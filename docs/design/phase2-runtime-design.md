@@ -251,7 +251,7 @@ Per-shard atomic reservation state (protected by shard mutex/cond):
 
 **Strict Priority Dequeue:** The shard worker **always** dequeues from `classALane` first whenever `classALane` is non-empty, preserving per-`PeerKey` FIFO order within `classALane`, and only dequeues from `classBLane` when `classALane` is empty. Class A items therefore never wait behind queued Class B items.
 
-**Class B Synchronous Execution Contract (`P2-DESIGN-REV-3`):**
+**Class B Synchronous Execution Contract (`P2-DESIGN-REV-4`):**
 Because each shard has a single worker goroutine (no second Dispatcher worker pool is created), an in-flight Class B handler that blocks would still delay the next Class A dequeue on that shard. Therefore, every Class B handler **must** obey the following strict contract:
 - **No Telegram RPCs.**
 - **No network or disk I/O waits.**
@@ -484,7 +484,7 @@ All Phase 2 tests must pass under `go test -race ./...` using deterministic sync
 31. `Responder`: P2-D verifies `EditOrReply` outgoing-edit vs incoming-reply/fallback behavior and `React`; P2-E verifies `AutoDelete` scheduling through `TaskTracker` and bounded cooperative cancellation on shutdown.
 32. `Middleware` authorization pipeline: `#noub` chat opt-out, scope gating (`private`/`group`/`channel`/`bot`), `owner` vs `sudo` (`addsudo` + `addscmd` allowlist), and `OnlyAdmins` ordering.
 33. `Runner` `starting` gate: P2-B verifies readiness state transitions and rejection before `OnStart` through a deterministic readiness seam; P2-C verifies actual Dispatcher integration, including startup `getDifference` updates emitted after `OnStart` (`runnerState == initialized && dispatcherAccepting`) succeeds.
-34. Class B non-blocking execution contract: verifies Class B handlers perform only brief local processing and do not stall Class A without introducing a second Dispatcher worker pool.
+34. Class B architectural boundary: verify there is no arbitrary Class B callback/plugin API or injected Telegram/database/TaskTracker/service dependency, that the dispatcher-owned allowlisted path accepts only bounded local data/operations, and that unknown Class B updates are shed/dropped and counted. The test does not claim to prove arbitrary Go code can never block.
 
 ---
 
