@@ -192,9 +192,9 @@ func sanitizeField(f zapcore.Field) zapcore.Field {
 			return zap.String(f.Key, SanitizeText(err.Error()))
 		}
 		return zap.String(f.Key, "<nil>")
-	case zapcore.ByteStringType, zapcore.BinaryType, zapcore.StringerType, zapcore.InlineMarshalerType:
-		// Fail closed: raw bytes, arbitrary fmt.Stringer, and inline marshalers
-		// may emit unannotated secrets without key=value patterns.
+	case zapcore.ByteStringType, zapcore.BinaryType, zapcore.StringerType, zapcore.InlineMarshalerType, zapcore.ArrayMarshalerType:
+		// Fail closed: raw bytes, arbitrary fmt.Stringer, inline marshalers, and
+		// custom array marshalers may emit unannotated secrets without key=value patterns.
 		return zap.String(f.Key, redactedValue)
 	case zapcore.ObjectMarshalerType:
 		if om, ok := f.Interface.(zapcore.ObjectMarshaler); ok && om != nil {
@@ -205,7 +205,7 @@ func sanitizeField(f zapcore.Field) zapcore.Field {
 			return zap.Any(f.Key, sanitizeValue(enc.Fields, 0))
 		}
 		return zap.String(f.Key, redactedValue)
-	case zapcore.ReflectType, zapcore.ArrayMarshalerType:
+	case zapcore.ReflectType:
 		return zap.Any(f.Key, sanitizeValue(f.Interface, 0))
 	default:
 		// Fail closed on UnknownType or any unrecognized FieldType.

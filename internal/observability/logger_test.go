@@ -30,6 +30,17 @@ func (o secretObjectMarshaler) MarshalLogObject(enc zapcore.ObjectEncoder) error
 	return nil
 }
 
+type secretArrayMarshaler struct {
+	items []string
+}
+
+func (a secretArrayMarshaler) MarshalLogArray(enc zapcore.ArrayEncoder) error {
+	for _, it := range a.items {
+		enc.AppendString(it)
+	}
+	return nil
+}
+
 func TestIsSensitiveFieldName(t *testing.T) {
 	cases := []struct {
 		name string
@@ -84,6 +95,7 @@ func TestLoggerRedaction(t *testing.T) {
 		"raw-bytestring-without-kv",
 		"raw-stringer-credential",
 		"obj-marshaler-secret-xyz",
+		"array-marshaler-secret-xyz",
 	}
 
 	logger.Info("startup check token=s3cr3t-tok-value",
@@ -94,6 +106,7 @@ func TestLoggerRedaction(t *testing.T) {
 		zap.Binary("raw_blob", []byte("authkey-bytes-xyz")),
 		zap.Stringer("neutral_info", secretStringer{val: "raw-stringer-credential"}),
 		zap.Object("neutral_obj", secretObjectMarshaler{token: "obj-marshaler-secret-xyz", safe: "ok"}),
+		zap.Array("neutral_arr", secretArrayMarshaler{items: []string{"array-marshaler-secret-xyz"}}),
 		zap.Field{Key: "neutral_unknown_type", Type: zapcore.FieldType(250), String: "should-redact"},
 		zap.Error(errors.New("dial failed: api_hash=deadbeef-api-hash Authorization: Bearer bearer-secret-999")),
 		zap.Any("nested_map", map[string]any{
@@ -135,6 +148,9 @@ func TestLoggerRedaction(t *testing.T) {
 	}
 	if parsed["neutral_unknown_type"] != redactedValue {
 		t.Fatalf("expected unknown FieldType redacted, got %v", parsed["neutral_unknown_type"])
+	}
+	if parsed["neutral_arr"] != redactedValue {
+		t.Fatalf("expected neutral ArrayMarshaler redacted, got %v", parsed["neutral_arr"])
 	}
 	obj, ok := parsed["neutral_obj"].(map[string]any)
 	if !ok || obj["bot_token"] != redactedValue || obj["status"] != "ok" {
