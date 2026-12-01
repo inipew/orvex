@@ -127,8 +127,25 @@ func (s *SQLiteStore) SaveNote(ctx context.Context, ownerUserID int64, name, con
 	return out, nil
 }
 
+func (s *SQLiteStore) validateOwnerNotesBudgetReader(ctx context.Context, ownerUserID int64) error {
+	var count int
+	var totalBytes int
+	if err := s.pools.Reader.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(name AS BLOB)) + LENGTH(CAST(content AS BLOB))), 0)
+		 FROM notes
+		 WHERE owner_user_id = ?`,
+		ownerUserID,
+	).Scan(&count, &totalBytes); err != nil {
+		return fmt.Errorf("appstore: check note read bounds: %w", err)
+	}
+	if count > MaxNotesPerOwner || totalBytes > MaxNotesTotalBytesPerOwner {
+		return ErrNoteLimitExceeded
+	}
+	return nil
+}
+
 // GetNote loads a note by normalized name, failing closed if persisted data
-// violates size invariants.
+// or per-owner quotas violate invariants.
 func (s *SQLiteStore) GetNote(ctx context.Context, ownerUserID int64, name string) (Note, error) {
 	if ctx == nil {
 		return Note{}, errors.New("appstore: ctx must not be nil")
@@ -138,6 +155,9 @@ func (s *SQLiteStore) GetNote(ctx context.Context, ownerUserID int64, name strin
 	}
 	normName, err := NormalizeNoteName(name)
 	if err != nil {
+		return Note{}, err
+	}
+	if err := s.validateOwnerNotesBudgetReader(ctx, ownerUserID); err != nil {
 		return Note{}, err
 	}
 
@@ -154,7 +174,10 @@ func (s *SQLiteStore) GetNote(ctx context.Context, ownerUserID int64, name strin
 	if err != nil {
 		return Note{}, fmt.Errorf("appstore: get note: %w", err)
 	}
-	if len(out.Name) > MaxNoteNameBytes || len(out.Content) == 0 || len(out.Content) > MaxNoteContentBytes {
+	if normStored, nErr := NormalizeNoteName(out.Name); nErr != nil || normStored != out.Name {
+		return Note{}, ErrInvalidNoteName
+	}
+	if len(out.Content) == 0 || len(out.Content) > MaxNoteContentBytes {
 		return Note{}, ErrNoteContentInvalid
 	}
 	return out, nil
@@ -205,9 +228,12 @@ func (s *SQLiteStore) ListNotes(ctx context.Context, ownerUserID int64, limit, o
 	if limit <= 0 || limit > MaxListNotesLimit {
 		limit = MaxListNotesLimit
 	}
+	if err := s.validateOwnerNotesBudgetReader(ctx, ownerUserID); err != nil {
+		return nil, err
+	}
 
 	rows, err := s.pools.Reader.QueryContext(ctx,
-		`SELECT name, created_at, updated_at
+		`SELECT name, LENGTH(CAST(content AS BLOB)), created_at, updated_at
 		 FROM notes
 		 WHERE owner_user_id = ?
 		 ORDER BY name ASC
@@ -222,11 +248,15 @@ func (s *SQLiteStore) ListNotes(ctx context.Context, ownerUserID int64, limit, o
 	var out []NoteMeta
 	for rows.Next() {
 		var m NoteMeta
-		if err := rows.Scan(&m.Name, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		var contentBytes int
+		if err := rows.Scan(&m.Name, &contentBytes, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("appstore: scan note meta: %w", err)
 		}
-		if len(m.Name) > MaxNoteNameBytes {
+		if normStored, nErr := NormalizeNoteName(m.Name); nErr != nil || normStored != m.Name {
 			return nil, ErrInvalidNoteName
+		}
+		if contentBytes <= 0 || contentBytes > MaxNoteContentBytes {
+			return nil, ErrNoteContentInvalid
 		}
 		out = append(out, m)
 	}

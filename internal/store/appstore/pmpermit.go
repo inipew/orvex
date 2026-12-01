@@ -68,8 +68,22 @@ func isValidPMStatus(st PMPeerStatus) bool {
 	return st == PMStatusPending || st == PMStatusApproved || st == PMStatusBlocked
 }
 
+func isValidPMRecord(st PMPeerStatus, warnCount int, expiresAt int64) bool {
+	if warnCount < 0 {
+		return false
+	}
+	switch st {
+	case PMStatusPending, PMStatusApproved:
+		return expiresAt > 0
+	case PMStatusBlocked:
+		return expiresAt == 0
+	default:
+		return false
+	}
+}
+
 func isExpiredPMPeer(st PMPeerStatus, expiresAt, nowUnix int64) bool {
-	return st != PMStatusBlocked && expiresAt > 0 && expiresAt <= nowUnix
+	return st != PMStatusBlocked && expiresAt <= nowUnix
 }
 
 // SetPMConfig persists PM Permit configuration for ownerUserID.
@@ -160,7 +174,7 @@ func (s *SQLiteStore) GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUni
 		return PMPeerState{}, false, fmt.Errorf("appstore: get pmpermit peer: %w", err)
 	}
 	out.Status = PMPeerStatus(statusStr)
-	if !isValidPMStatus(out.Status) || out.WarnCount < 0 {
+	if !isValidPMRecord(out.Status, out.WarnCount, out.ExpiresAt) {
 		return PMPeerState{}, false, ErrPMCorruptRecord
 	}
 	if isExpiredPMPeer(out.Status, out.ExpiresAt, nowUnix) {
@@ -227,6 +241,9 @@ func (s *SQLiteStore) SetPMPeerStatus(ctx context.Context, ownerUserID, peerID i
 			ttl = DefaultPMPeerTTL
 		}
 		expiresAt = nowUnix + int64(ttl.Seconds())
+		if expiresAt <= 0 {
+			return fmt.Errorf("%w: invalid expiry timestamp", ErrPMConfigInvalid)
+		}
 	}
 
 	tx, err := s.pools.Writer.BeginTx(ctx, nil)
@@ -331,7 +348,7 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 
 	if exists {
 		cur.Status = PMPeerStatus(statusStr)
-		if !isValidPMStatus(cur.Status) || cur.WarnCount < 0 {
+		if !isValidPMRecord(cur.Status, cur.WarnCount, cur.ExpiresAt) {
 			return PMPeerState{}, ErrPMCorruptRecord
 		}
 		if cur.Status == PMStatusApproved && !isExpiredPMPeer(cur.Status, cur.ExpiresAt, nowUnix) {
@@ -362,6 +379,8 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 	if nextWarns >= maxWarns {
 		nextStatus = PMStatusBlocked
 		nextExpires = 0
+	} else if nextExpires <= 0 {
+		return PMPeerState{}, fmt.Errorf("%w: invalid expiry timestamp", ErrPMConfigInvalid)
 	}
 
 	if _, err := tx.ExecContext(ctx,

@@ -186,17 +186,50 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 	if err := pools2.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM pmpermit_peers WHERE owner_user_id = ?`, ownerID).Scan(&nonExpired); err != nil {
 		t.Fatalf("count nonExpired: %v", err)
 	}
-	tx2, _ := pools2.Writer.BeginTx(ctx, nil)
+	tx2, err := pools2.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx tx2: %v", err)
+	}
 	for i := 10000; i < 10000+MaxPMPeerEntriesPerOwner-nonExpired; i++ {
-		_, _ = tx2.ExecContext(ctx,
+		if _, err := tx2.ExecContext(ctx,
 			`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at)
 			 VALUES (?, ?, 'blocked', 3, 10, 0, 10)`,
 			ownerID, i,
-		)
+		); err != nil {
+			t.Fatalf("insert blocked peer %d: %v", i, err)
+		}
 	}
-	_ = tx2.Commit()
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("commit tx2: %v", err)
+	}
 	if _, err := store2.RecordPMWarning(ctx, ownerID, 55555, 3, 100, time.Hour); !errors.Is(err, ErrPMPeerLimitExceeded) {
 		t.Fatalf("1001st peer RecordPMWarning = %v, want ErrPMPeerLimitExceeded", err)
+	}
+
+	// 6. Corrupt status/expiry invariants fail closed with ErrPMCorruptRecord.
+	corruptCases := []struct {
+		peerID    int64
+		status    string
+		expiresAt int64
+	}{
+		{peerID: 70001, status: "approved", expiresAt: 0},
+		{peerID: 70002, status: "pending", expiresAt: 0},
+		{peerID: 70003, status: "blocked", expiresAt: 999999},
+	}
+	for _, tc := range corruptCases {
+		if _, err := pools2.Writer.ExecContext(ctx,
+			`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at)
+			 VALUES (?, ?, ?, 1, 10, ?, 10)`,
+			ownerID, tc.peerID, tc.status, tc.expiresAt,
+		); err != nil {
+			t.Fatalf("insert corrupt peer %d: %v", tc.peerID, err)
+		}
+		if _, _, err := store2.GetPMPeer(ctx, ownerID, tc.peerID, 100); !errors.Is(err, ErrPMCorruptRecord) {
+			t.Fatalf("GetPMPeer corrupt (%s, %d) = %v, want ErrPMCorruptRecord", tc.status, tc.expiresAt, err)
+		}
+		if _, err := store2.RecordPMWarning(ctx, ownerID, tc.peerID, 3, 100, time.Hour); !errors.Is(err, ErrPMCorruptRecord) {
+			t.Fatalf("RecordPMWarning corrupt (%s, %d) = %v, want ErrPMCorruptRecord", tc.status, tc.expiresAt, err)
+		}
 	}
 }
 
@@ -230,7 +263,7 @@ func TestAppStoreNotesCRUDLimitsAndConcurrency(t *testing.T) {
 		t.Fatalf("oversized content err = %v, want ErrNoteContentInvalid", err)
 	}
 
-	// Legacy oversized row fails closed on GetNote.
+	// Legacy oversized content fails closed on both GetNote and ListNotes (no partial results).
 	if _, err := pools.Writer.ExecContext(ctx,
 		`INSERT INTO notes (owner_user_id, name, content, created_at, updated_at) VALUES (?, 'corrupt', ?, 1, 1)`,
 		ownerID, strings.Repeat("z", MaxNoteContentBytes+1),
@@ -240,7 +273,24 @@ func TestAppStoreNotesCRUDLimitsAndConcurrency(t *testing.T) {
 	if _, err := store.GetNote(ctx, ownerID, "corrupt"); !errors.Is(err, ErrNoteContentInvalid) {
 		t.Fatalf("corrupt GetNote = %v, want ErrNoteContentInvalid", err)
 	}
+	if listErr, err := store.ListNotes(ctx, ownerID, 10, 0); !errors.Is(err, ErrNoteContentInvalid) || listErr != nil {
+		t.Fatalf("corrupt ListNotes = (%+v, %v), want (nil, ErrNoteContentInvalid)", listErr, err)
+	}
 	_ = store.DeleteNote(ctx, ownerID, "corrupt")
+
+	// Legacy non-canonical/invalid note name fails closed on ListNotes.
+	if _, err := pools.Writer.ExecContext(ctx,
+		`INSERT INTO notes (owner_user_id, name, content, created_at, updated_at) VALUES (?, 'BadName', 'ok', 1, 1)`,
+		ownerID,
+	); err != nil {
+		t.Fatalf("insert non-canonical note: %v", err)
+	}
+	if listErr, err := store.ListNotes(ctx, ownerID, 10, 0); !errors.Is(err, ErrInvalidNoteName) || listErr != nil {
+		t.Fatalf("non-canonical ListNotes = (%+v, %v), want (nil, ErrInvalidNoteName)", listErr, err)
+	}
+	if _, err := pools.Writer.ExecContext(ctx, `DELETE FROM notes WHERE owner_user_id = ? AND name = 'BadName'`, ownerID); err != nil {
+		t.Fatalf("cleanup BadName: %v", err)
+	}
 
 	// 3. Delete & missing error.
 	if err := store.DeleteNote(ctx, ownerID, "my_note-1"); err != nil {
@@ -279,6 +329,37 @@ func TestAppStoreNotesCRUDLimitsAndConcurrency(t *testing.T) {
 	}
 	if _, err := store.SaveNote(ctx, owner2, "overflow", "x", 101); !errors.Is(err, ErrNoteLimitExceeded) {
 		t.Fatalf("101st note = %v, want ErrNoteLimitExceeded", err)
+	}
+
+	// Legacy >100 notes fails closed on both GetNote and ListNotes.
+	if _, err := pools.Writer.ExecContext(ctx,
+		`INSERT INTO notes (owner_user_id, name, content, created_at, updated_at) VALUES (?, 'legacy_over_count', 'x', 1, 1)`,
+		owner2,
+	); err != nil {
+		t.Fatalf("insert 101st legacy note: %v", err)
+	}
+	if _, err := store.GetNote(ctx, owner2, "n000"); !errors.Is(err, ErrNoteLimitExceeded) {
+		t.Fatalf("legacy >100 GetNote = %v, want ErrNoteLimitExceeded", err)
+	}
+	if listErr, err := store.ListNotes(ctx, owner2, 10, 0); !errors.Is(err, ErrNoteLimitExceeded) || listErr != nil {
+		t.Fatalf("legacy >100 ListNotes = (%+v, %v), want (nil, ErrNoteLimitExceeded)", listErr, err)
+	}
+
+	// Legacy >128 KiB total bytes fails closed on both GetNote and ListNotes.
+	const owner4 int64 = 404
+	for i := 0; i < 32; i++ {
+		if _, err := pools.Writer.ExecContext(ctx,
+			`INSERT INTO notes (owner_user_id, name, content, created_at, updated_at) VALUES (?, ?, ?, 1, 1)`,
+			owner4, fmt.Sprintf("leg%02d", i), chunk,
+		); err != nil {
+			t.Fatalf("insert legacy byte note %d: %v", i, err)
+		}
+	}
+	if _, err := store.GetNote(ctx, owner4, "leg00"); !errors.Is(err, ErrNoteLimitExceeded) {
+		t.Fatalf("legacy >128KiB GetNote = %v, want ErrNoteLimitExceeded", err)
+	}
+	if listErr, err := store.ListNotes(ctx, owner4, 10, 0); !errors.Is(err, ErrNoteLimitExceeded) || listErr != nil {
+		t.Fatalf("legacy >128KiB ListNotes = (%+v, %v), want (nil, ErrNoteLimitExceeded)", listErr, err)
 	}
 
 	// 5. Concurrent -race across AFK, PM Permit, and Notes.
