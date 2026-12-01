@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
@@ -12,9 +13,14 @@ import (
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
+
+	"github.com/inipew/orvex/internal/store/updatestore"
 )
 
-const defaultMaxChannelDiffConcurrency = 4
+const (
+	defaultMaxChannelDiffConcurrency = 4
+	defaultBootstrapTimeout          = 15 * time.Second
+)
 
 // LifecycleState represents the observable lifecycle state of Runner.
 type LifecycleState string
@@ -42,19 +48,28 @@ var (
 
 type updatesRunFunc func(ctx context.Context, mgr *updates.Manager, api updates.API, userID int64, opt updates.AuthOptions) error
 
+// BootstrapStore inspects and atomically commits initial Telegram update
+// baselines before updates.Manager.Run is allowed to start.
+type BootstrapStore interface {
+	InspectBootstrapState(ctx context.Context, userID int64) (updatestore.BootstrapAssessment, error)
+	CommitInitialBaseline(ctx context.Context, userID int64, st updates.State, nowUnix int64) error
+}
+
 // RunnerConfig configures the thin gotd/td lifecycle adapter.
 type RunnerConfig struct {
-	AppID           int
-	AppHash         string
-	SessionStorage  session.Storage
-	PeerStorage     peers.Storage
-	PeerCache       peers.Cache
-	UpdateStorage   updates.StateStorage
-	UpdateHandler   telegram.UpdateHandler
-	FloodWait       *FloodWaitMW
-	Authenticator   auth.UserAuthenticator
-	ClientOptions   telegram.Options
-	MaxChannelDiffs int
+	AppID            int
+	AppHash          string
+	SessionStorage   session.Storage
+	PeerStorage      peers.Storage
+	PeerCache        peers.Cache
+	UpdateStorage    updates.StateStorage
+	BootstrapStore   BootstrapStore
+	BootstrapTimeout time.Duration
+	UpdateHandler    telegram.UpdateHandler
+	FloodWait        *FloodWaitMW
+	Authenticator    auth.UserAuthenticator
+	ClientOptions    telegram.Options
+	MaxChannelDiffs  int
 }
 
 // Runner owns the narrow lifecycle integration between ORVEX and gotd/td's
@@ -280,8 +295,86 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("tgadapter: fetch self: %w", err)
 		}
 
-		return r.StartUpdates(ctx, r.client.API(), self.ID, self.Bot, nil)
+		return r.StartUpdatesWithBootstrap(ctx, r.client.API(), self.ID, self.Bot, nil)
 	})
+}
+
+// PrepareBootstrap enforces ORVEX's fail-closed bootstrap gate before
+// updates.Manager.Run can execute, preventing gotd's loadState from silently
+// calling UpdatesGetState on a missing or corrupt local checkpoint.
+func (r *Runner) PrepareBootstrap(ctx context.Context, api updates.API, userID int64) (updatestore.BootstrapAssessment, error) {
+	if r == nil {
+		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: runner is nil")
+	}
+	if ctx == nil {
+		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: ctx must not be nil")
+	}
+	if api == nil {
+		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: api must not be nil")
+	}
+	if userID <= 0 {
+		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: userID must be > 0")
+	}
+	if r.cfg.BootstrapStore == nil {
+		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: BootstrapStore must not be nil")
+	}
+
+	assessment, err := r.cfg.BootstrapStore.InspectBootstrapState(ctx, userID)
+	if err != nil {
+		return updatestore.BootstrapAssessment{}, err
+	}
+
+	switch assessment.Status {
+	case updatestore.BootstrapExisting:
+		return assessment, nil
+	case updatestore.BootstrapFresh:
+		timeout := r.cfg.BootstrapTimeout
+		if timeout <= 0 {
+			timeout = defaultBootstrapTimeout
+		}
+		bootCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		tgState, err := api.UpdatesGetState(bootCtx)
+		if err != nil {
+			return updatestore.BootstrapAssessment{}, fmt.Errorf("tgadapter: fetch initial updates state: %w", err)
+		}
+		if tgState == nil {
+			return updatestore.BootstrapAssessment{}, errors.New("tgadapter: received nil initial updates state")
+		}
+
+		initial := updates.State{
+			Pts:  tgState.Pts,
+			Qts:  tgState.Qts,
+			Date: tgState.Date,
+			Seq:  tgState.Seq,
+		}
+		if err := r.cfg.BootstrapStore.CommitInitialBaseline(ctx, userID, initial, time.Now().Unix()); err != nil {
+			return updatestore.BootstrapAssessment{}, err
+		}
+		return updatestore.BootstrapAssessment{
+			Status: updatestore.BootstrapExisting,
+			State:  initial,
+		}, nil
+	default:
+		return updatestore.BootstrapAssessment{}, fmt.Errorf("tgadapter: unsupported bootstrap status %d", assessment.Status)
+	}
+}
+
+// StartUpdatesWithBootstrap executes PrepareBootstrap and only starts the
+// owned updates.Manager if local checkpoint state is verified or atomically
+// initialized.
+func (r *Runner) StartUpdatesWithBootstrap(
+	ctx context.Context,
+	api updates.API,
+	userID int64,
+	isBot bool,
+	onStart func(context.Context),
+) error {
+	if _, err := r.PrepareBootstrap(ctx, api, userID); err != nil {
+		return err
+	}
+	return r.StartUpdates(ctx, api, userID, isBot, onStart)
 }
 
 // StartUpdates transitions Runner from stopped -> starting -> initialized (at OnStart)

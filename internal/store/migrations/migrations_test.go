@@ -59,3 +59,52 @@ func TestPhase1MigrationsSingleAuthority(t *testing.T) {
 		t.Fatalf("updatestore SetState after migrate: %v", err)
 	}
 }
+
+func TestPhase2MigrationsUpgradeFromPhase1(t *testing.T) {
+	ctx := context.Background()
+	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "phase2.db"))
+	if err != nil {
+		t.Fatalf("OpenPools: %v", err)
+	}
+	defer pools.Close()
+
+	// Apply Phase 1 first and seed Phase 1 data.
+	if _, err := sqlite.Migrate(ctx, pools.Writer, Phase1()); err != nil {
+		t.Fatalf("Migrate Phase1: %v", err)
+	}
+	us, err := updatestore.NewSQLiteStorage(pools)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage: %v", err)
+	}
+	if err := us.SetState(ctx, 42, updates.State{Pts: 7, Qts: 1, Date: 100, Seq: 2}); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+
+	// Upgrade to Phase 2: should apply only the new migration(s) non-destructively.
+	applied, err := sqlite.Migrate(ctx, pools.Writer, Phase2())
+	if err != nil {
+		t.Fatalf("Migrate Phase2: %v", err)
+	}
+	if applied != len(Phase2())-len(Phase1()) {
+		t.Fatalf("Phase2 upgrade applied = %d, want %d", applied, len(Phase2())-len(Phase1()))
+	}
+
+	// Phase 1 data remains intact.
+	st, found, err := us.GetState(ctx, 42)
+	if err != nil || !found || st.Pts != 7 || st.Date != 100 {
+		t.Fatalf("Phase 1 state lost after Phase2 upgrade: (%+v, %v, %v)", st, found, err)
+	}
+
+	// Re-running Phase2 is idempotent.
+	applied2, err := sqlite.Migrate(ctx, pools.Writer, Phase2())
+	if err != nil || applied2 != 0 {
+		t.Fatalf("repeat Phase2 Migrate = (%d, %v), want (0, nil)", applied2, err)
+	}
+
+	// CHECK constraint on update_bootstrap_state rejects init_completed outside {0, 1}.
+	if _, err := pools.Writer.ExecContext(ctx,
+		`INSERT INTO update_bootstrap_state (user_id, init_completed, initialized_at) VALUES (42, 2, 100)`,
+	); err == nil {
+		t.Fatal("expected CHECK constraint to reject init_completed = 2")
+	}
+}

@@ -16,3 +16,11 @@ func Phase1() []sqlite.Migration {
 		updatestore.Migration(2),
 	}
 }
+
+// Phase2 returns the fixed, strictly ordered SQLite migrations required
+// through Phase 2, extending Phase1 non-destructively.
+func Phase2() []sqlite.Migration {
+	migs := Phase1()
+	migs = append(migs, updatestore.BootstrapMigration(3))
+	return migs
+}

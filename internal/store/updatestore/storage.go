@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/gotd/td/telegram/updates"
 
@@ -38,7 +39,8 @@ CREATE TABLE IF NOT EXISTS update_channel_pts (
 
 // SQLiteStorage persists update state and per-channel pts in SQLite.
 type SQLiteStorage struct {
-	pools *sqlite.Pools
+	pools       *sqlite.Pools
+	bootstrapMu sync.Mutex
 }
 
 // NewSQLiteStorage creates a SQLiteStorage backed by pools.
