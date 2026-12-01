@@ -3,6 +3,7 @@
 package migrations
 
 import (
+	"github.com/inipew/orvex/internal/store/appstore"
 	"github.com/inipew/orvex/internal/store/peerstore"
 	"github.com/inipew/orvex/internal/store/sqlite"
 	"github.com/inipew/orvex/internal/store/updatestore"
@@ -21,6 +22,9 @@ func Phase1() []sqlite.Migration {
 // through Phase 2, extending Phase1 non-destructively.
 func Phase2() []sqlite.Migration {
 	migs := Phase1()
-	migs = append(migs, updatestore.BootstrapMigration(3))
+	migs = append(migs,
+		updatestore.BootstrapMigration(3),
+		appstore.Migration(4),
+	)
 	return migs
 }

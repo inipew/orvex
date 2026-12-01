@@ -50,15 +50,19 @@ type TGResponderAPI interface {
 	MessagesSendMessage(ctx context.Context, request *tg.MessagesSendMessageRequest) (tg.UpdatesClass, error)
 	MessagesEditMessage(ctx context.Context, request *tg.MessagesEditMessageRequest) (tg.UpdatesClass, error)
 	MessagesSendReaction(ctx context.Context, request *tg.MessagesSendReactionRequest) (tg.UpdatesClass, error)
+	MessagesDeleteMessages(ctx context.Context, request *tg.MessagesDeleteMessagesRequest) (*tg.MessagesAffectedMessages, error)
+	ChannelsDeleteMessages(ctx context.Context, request *tg.ChannelsDeleteMessagesRequest) (*tg.MessagesAffectedMessages, error)
 }
 
 // TGResponderConfig configures a TGResponder for a single message context.
 type TGResponderConfig struct {
 	API          TGResponderAPI
 	InputPeer    tg.InputPeerClass
+	Peer         PeerKey
 	TriggerMsgID int
 	IsOutgoing   bool
 	RPCTimeout   time.Duration
+	TaskTracker  *TaskTracker
 }
 
 // TGResponder implements Responder over TGResponderAPI.
@@ -157,9 +161,55 @@ func (r *TGResponder) EditOrReply(ctx context.Context, text string, opts ...Repl
 	return r.Reply(ctx, text, opts...)
 }
 
-func (r *TGResponder) AutoDelete(_ context.Context, _ int, _ time.Duration) error {
-	// Contract reserved in P2-D; implementation wired to TaskTracker in P2-E.
-	return ErrAutoDeleteUnavailable
+func (r *TGResponder) AutoDelete(ctx context.Context, msgID int, delay time.Duration) error {
+	if msgID <= 0 {
+		return errors.New("runtime: responder autodelete requires msgID > 0")
+	}
+	if delay < 0 {
+		return errors.New("runtime: responder autodelete requires delay >= 0")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if r.cfg.TaskTracker == nil {
+		return ErrAutoDeleteUnavailable
+	}
+
+	_, err := r.cfg.TaskTracker.Go("autodelete", r.cfg.Peer, func(taskCtx context.Context) error {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-taskCtx.Done():
+				timer.Stop()
+				return taskCtx.Err()
+			case <-timer.C:
+			}
+		} else if err := taskCtx.Err(); err != nil {
+			return err
+		}
+
+		rpcCtx, cancel := r.withTimeout(taskCtx)
+		defer cancel()
+
+		if ch, ok := r.cfg.InputPeer.(*tg.InputPeerChannel); ok {
+			_, err := r.cfg.API.ChannelsDeleteMessages(rpcCtx, &tg.ChannelsDeleteMessagesRequest{
+				Channel: &tg.InputChannel{
+					ChannelID:  ch.ChannelID,
+					AccessHash: ch.AccessHash,
+				},
+				ID: []int{msgID},
+			})
+			return err
+		}
+		_, err := r.cfg.API.MessagesDeleteMessages(rpcCtx, &tg.MessagesDeleteMessagesRequest{
+			Revoke: true,
+			ID:     []int{msgID},
+		})
+		return err
+	})
+	return err
 }
 
 func (r *TGResponder) React(ctx context.Context, msgID int, emoji string) error {

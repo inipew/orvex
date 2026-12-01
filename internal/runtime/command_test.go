@@ -63,11 +63,15 @@ func TestParseCommandPrefixesQuotesAndFlags(t *testing.T) {
 }
 
 type fakeTGResponderAPI struct {
-	sendCalls  int
-	editCalls  int
-	reactCalls int
-	editErr    error
-	lastEmoji  string
+	sendCalls    int
+	editCalls    int
+	reactCalls   int
+	deleteCalls  atomic.Int32
+	chanDelCalls atomic.Int32
+	editErr      error
+	deleteErr    error
+	lastEmoji    string
+	deletedCh    chan int
 }
 
 func (f *fakeTGResponderAPI) MessagesSendMessage(_ context.Context, _ *tg.MessagesSendMessageRequest) (tg.UpdatesClass, error) {
@@ -91,6 +95,28 @@ func (f *fakeTGResponderAPI) MessagesSendReaction(_ context.Context, req *tg.Mes
 		}
 	}
 	return &tg.Updates{}, nil
+}
+
+func (f *fakeTGResponderAPI) MessagesDeleteMessages(_ context.Context, req *tg.MessagesDeleteMessagesRequest) (*tg.MessagesAffectedMessages, error) {
+	f.deleteCalls.Add(1)
+	if f.deletedCh != nil && len(req.ID) > 0 {
+		f.deletedCh <- req.ID[0]
+	}
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	return &tg.MessagesAffectedMessages{}, nil
+}
+
+func (f *fakeTGResponderAPI) ChannelsDeleteMessages(_ context.Context, req *tg.ChannelsDeleteMessagesRequest) (*tg.MessagesAffectedMessages, error) {
+	f.chanDelCalls.Add(1)
+	if f.deletedCh != nil && len(req.ID) > 0 {
+		f.deletedCh <- req.ID[0]
+	}
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	return &tg.MessagesAffectedMessages{}, nil
 }
 
 func TestResponderEditOrReplyReactAndAutoDeleteContract(t *testing.T) {

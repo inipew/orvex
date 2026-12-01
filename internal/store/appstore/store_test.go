@@ -1,0 +1,157 @@
+package appstore
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/inipew/orvex/internal/runtime"
+	"github.com/inipew/orvex/internal/store/peerstore"
+	"github.com/inipew/orvex/internal/store/sqlite"
+	"github.com/inipew/orvex/internal/store/updatestore"
+)
+
+func openMigratedAppStore(t *testing.T) (*SQLiteStore, *sqlite.Pools) {
+	t.Helper()
+	ctx := context.Background()
+	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "appstore.db"))
+	if err != nil {
+		t.Fatalf("OpenPools: %v", err)
+	}
+	t.Cleanup(func() { _ = pools.Close() })
+
+	// Verify upgrade from Phase 1 (peerstore + updatestore) to Phase 2 (bootstrap + appstore).
+	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{
+		peerstore.Migration(1),
+		updatestore.Migration(2),
+	}); err != nil {
+		t.Fatalf("Migrate Phase1: %v", err)
+	}
+	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{
+		peerstore.Migration(1),
+		updatestore.Migration(2),
+		updatestore.BootstrapMigration(3),
+		Migration(4),
+	}); err != nil {
+		t.Fatalf("Migrate Phase2: %v", err)
+	}
+
+	store, err := NewSQLiteStore(pools)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	return store, pools
+}
+
+func TestAppStoreNoDDLInConstructorAndCRUD(t *testing.T) {
+	ctx := context.Background()
+
+	// Constructor must NOT create tables on an unmigrated database.
+	unmigratedPools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "unmigrated.db"))
+	if err != nil {
+		t.Fatalf("OpenPools: %v", err)
+	}
+	defer unmigratedPools.Close()
+
+	unmigrated, err := NewSQLiteStore(unmigratedPools)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	if err := unmigrated.SetPluginEnabled(ctx, "ping", true, 100); err == nil {
+		t.Fatal("expected SQLite error on unmigrated database (no DDL in constructor)")
+	}
+
+	store, pools := openMigratedAppStore(t)
+
+	// 1. Plugins + CHECK constraint.
+	if err := store.SetPluginEnabled(ctx, "ping", true, 100); err != nil {
+		t.Fatalf("SetPluginEnabled: %v", err)
+	}
+	enabled, found, err := store.GetPluginState(ctx, "ping")
+	if err != nil || !found || !enabled {
+		t.Fatalf("GetPluginState = (%v, %v, %v), want (true, true, nil)", enabled, found, err)
+	}
+	if err := store.EnsurePluginDefaults(ctx, map[string]bool{"ping": false, "afk": false}, 101); err != nil {
+		t.Fatalf("EnsurePluginDefaults: %v", err)
+	}
+	// Existing "ping" must remain true; new "afk" seeded as false.
+	states, err := store.ListPluginStates(ctx)
+	if err != nil || !states["ping"] || states["afk"] {
+		t.Fatalf("ListPluginStates = (%v, %v), want ping=true afk=false", states, err)
+	}
+	if _, err := pools.Writer.ExecContext(ctx, `INSERT INTO plugins (name, enabled, updated_at) VALUES ('bad', 2, 1)`); err == nil {
+		t.Fatal("expected CHECK constraint to reject enabled=2")
+	}
+
+	// 2. Sudo users (idempotent add + remove).
+	if err := store.AddSudoUser(ctx, 42, 100); err != nil {
+		t.Fatalf("AddSudoUser: %v", err)
+	}
+	if err := store.AddSudoUser(ctx, 42, 101); err != nil {
+		t.Fatalf("duplicate AddSudoUser: %v", err)
+	}
+	if ok, err := store.IsSudoUser(ctx, 42); err != nil || !ok {
+		t.Fatalf("IsSudoUser(42) = (%v, %v)", ok, err)
+	}
+	if err := store.RemoveSudoUser(ctx, 42); err != nil {
+		t.Fatalf("RemoveSudoUser: %v", err)
+	}
+	if ok, err := store.IsSudoUser(ctx, 42); err != nil || ok {
+		t.Fatalf("IsSudoUser(42) after remove = (%v, %v)", ok, err)
+	}
+
+	// 3. Sudo commands (case-normalized).
+	if err := store.AddSudoCommand(ctx, "PiNg", 100); err != nil {
+		t.Fatalf("AddSudoCommand: %v", err)
+	}
+	if ok, err := store.IsSudoCommandAllowed(ctx, "ping"); err != nil || !ok {
+		t.Fatalf("IsSudoCommandAllowed(ping) = (%v, %v)", ok, err)
+	}
+	if err := store.RemoveSudoCommand(ctx, "PING"); err != nil {
+		t.Fatalf("RemoveSudoCommand: %v", err)
+	}
+	if ok, err := store.IsSudoCommandAllowed(ctx, "ping"); err != nil || ok {
+		t.Fatalf("IsSudoCommandAllowed(ping) after remove = (%v, %v)", ok, err)
+	}
+
+	// 4. Disabled chats.
+	peer := runtime.PeerKey{Kind: runtime.PeerChannel, ID: 9001}
+	if err := store.DisableChat(ctx, peer, 100); err != nil {
+		t.Fatalf("DisableChat: %v", err)
+	}
+	if disabled, err := store.IsChatDisabled(ctx, peer); err != nil || !disabled {
+		t.Fatalf("IsChatDisabled = (%v, %v)", disabled, err)
+	}
+	if err := store.EnableChat(ctx, peer); err != nil {
+		t.Fatalf("EnableChat: %v", err)
+	}
+	if disabled, err := store.IsChatDisabled(ctx, peer); err != nil || disabled {
+		t.Fatalf("IsChatDisabled after enable = (%v, %v)", disabled, err)
+	}
+
+	// 5. Plugin config (ErrPluginNotFound for missing plugin, CRUD for existing).
+	if err := store.SetPluginConfig(ctx, "missing", "k", "v", 100); !errors.Is(err, ErrPluginNotFound) {
+		t.Fatalf("SetPluginConfig missing plugin = %v, want ErrPluginNotFound", err)
+	}
+	if err := store.SetPluginConfig(ctx, "ping", "prefix", "!", 100); err != nil {
+		t.Fatalf("SetPluginConfig: %v", err)
+	}
+	val, ok, err := store.GetPluginConfig(ctx, "ping", "prefix")
+	if err != nil || !ok || val != "!" {
+		t.Fatalf("GetPluginConfig = (%q, %v, %v)", val, ok, err)
+	}
+	if err := store.DeletePluginConfig(ctx, "ping", "prefix"); err != nil {
+		t.Fatalf("DeletePluginConfig: %v", err)
+	}
+	if _, ok, err := store.GetPluginConfig(ctx, "ping", "prefix"); err != nil || ok {
+		t.Fatalf("GetPluginConfig after delete = (%v, %v)", ok, err)
+	}
+
+	// 6. Context cancellation propagation.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.ListPluginStates(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ListPluginStates = %v, want context.Canceled", err)
+	}
+}
