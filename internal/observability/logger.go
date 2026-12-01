@@ -12,9 +12,10 @@ import (
 
 // Options configures structured logger creation.
 type Options struct {
-	Level  string
-	Format string
-	Output io.Writer
+	Level      string
+	Format     string
+	Output     io.Writer
+	RingBuffer *RingBuffer
 }
 
 // NewLogger creates a structured zap.Logger wrapped with fail-closed secret redaction.
@@ -47,7 +48,10 @@ func NewLogger(opts Options) (*zap.Logger, zap.AtomicLevel, error) {
 	if out == nil {
 		out = os.Stderr
 	}
-	ws := zapcore.AddSync(out)
+	ws := zapcore.Lock(zapcore.AddSync(out))
+	if opts.RingBuffer != nil {
+		ws = zapcore.NewMultiWriteSyncer(ws, zapcore.AddSync(opts.RingBuffer))
+	}
 	core := &redactingCore{
 		next: zapcore.NewCore(enc, ws, atomicLvl),
 	}
