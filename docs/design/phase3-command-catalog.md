@@ -1,7 +1,7 @@
 # ORVEX — Phase 3 Command Catalog
-## All 15 MVP Commands & Automation Features
+## 16 MVP Command Entry Points & 3 Automation Features
 
-**Status:** Proposed (P3-A Design Closure)  
+**Status:** Approved — P3-A design closure  
 **Permission Rules:**
 - **Owner:** `c.SenderID == c.SelfID && c.SelfID > 0`
 - **Sudo:** `sudo_users` entry AND command primary name in `sudo_commands` (never allowed on `OwnerOnly` commands)
@@ -9,7 +9,7 @@
 
 ---
 
-## 1. Command Metadata Matrix (15 MVP Commands / Features)
+## 1. Command Metadata Matrix (16 Entry Points / 3 Automation Features)
 
 | # | Primary | Aliases | Plugin | Scope | Auth | Flags / Args | Hidden | Description |
 |---|---|---|---|---|---|---|---|---|
@@ -30,19 +30,32 @@
 | 15 | `pmpermit` | `a`, `da`, `block` | `pmpermit` | `ScopeAll` | `OwnerOnly: true` | `<on\|off\|approve\|disapprove\|block\|status> [user_id]` | `false` | Manage PM Permit policy and peer approval/block state |
 | 16* | `notes` | `note`, `addnote`, `remnote`, `listnote` | `notes` | `ScopeAll` | `OwnerOnly: false` (Sudo via `addscmd` for `notes`/`note`/`listnote`; mutations owner-only or explicit) | `<get\|add\|del\|list> [name] [content...]` | `false` | Manage bounded per-owner saved text notes |
 
-*\*Note:* All 15 MVP features from D15 (`help`, `status`, `enable`, `disable`, `sudo`, `addsudo`, `addscmd`, `ping`, `id`, `info`, `logs`, `setlvl`, `cancel`, `afk`, `pmpermit`, `notes`) are accounted for (`id` and `info` are distinct commands sharing the `diagnostics` plugin).
+*\*Note:* D15 specifies 16 command entry points when paired items are expanded (`id` and `info`; `logs` and `setlvl`) plus the three automation features `afk`, `pmpermit`, and `notes`.
 
 ---
 
-## 2. User-Facing Response & Error Conventions
+## 2. Alias and Subcommand Semantics
+
+`CommandContext.Command` retains the spelling the user typed; alias resolution selects the same canonical binding but does not rewrite that field. Therefore aliases with action semantics are explicit handler inputs:
+- `delsudo <user_id>` is equivalent to `addsudo --del <user_id>`.
+- `delscmd <command>` is equivalent to `addscmd --del <command>`.
+- `a <user_id>` and `da <user_id>` are equivalent to `pmpermit approve <user_id>` and `pmpermit disapprove <user_id>`; `block <user_id>` is equivalent to `pmpermit block <user_id>`.
+- `addnote`, `remnote`, and `listnote` map to `notes add`, `notes del`, and `notes list`; `note` maps to `notes` with the documented subcommand syntax.
+
+The `notes` command's command-level policy may allow sudo users through `addscmd`, but its handler must independently enforce owner identity for `add`/`del` mutations. Sudo authorization for `notes` permits only `get`/`list`; command-level middleware alone cannot express per-subcommand privilege.
+
+---
+
+## 3. User-Facing Response & Error Conventions
 
 - **Deterministic, Bounded Output:** All command responses are capped at `<= 3500` UTF-8 bytes (safe margin below Telegram's 4096-char message limit) with explicit truncation suffix `\n... (truncated)` when needed.
 - **Error Redaction:** Never echo raw SQLite error strings, file paths, tokens, or `access_hash` values in Telegram replies; return concise user-facing messages (`"invalid user ID"`, `"plugin is protected"`, `"note limit exceeded"`, `"internal storage error"`) while logging redacted details via `zap`.
 - **`help` Fuzzy Matching Rules:**
   - Query length capped at `64` bytes; oversized queries rejected with usage hint.
-  - Filters out commands belonging to disabled plugins and `OwnerOnly` commands when caller is non-owner.
-  - Exact primary/alias match shows detailed usage + flags.
-  - Unknown command returns up to `MaxHelpSuggestions = 3` candidates within Levenshtein distance `<= 2`.
+  - Excludes disabled-plugin commands and `Hidden` commands from normal listing and fuzzy suggestions. An exact `help <name>` lookup may show a hidden command only if the caller is authorized for it.
+  - Visibility must follow the actual `CommandPolicy`: owner sees all enabled non-hidden commands; non-owners see `Public` commands; sudo users see non-`OwnerOnly` commands only when the canonical primary name is in `sudo_commands`. `OwnerOnly` and unauthorized sudo-only commands must not appear to ordinary users. Apply the same filter to exact lookup and fuzzy suggestions; authorization-store errors fail closed for the affected restricted command.
+  - Exact primary/alias match shows canonical primary name, usage, flags, and description.
+  - Unknown command returns up to `MaxHelpSuggestions = 3` authorized candidates within Levenshtein distance `<= 2`.
 - **`addscmd` Security Guard:**
   - Resolves aliases to canonical primary command name before persisting.
   - Rejects `OwnerOnly` commands (`enable`, `disable`, `sudo`, `addsudo`, `addscmd`, `logs`, `setlvl`, `cancel`, `afk`, `pmpermit`) so sudo users can never be granted owner-only capabilities.
