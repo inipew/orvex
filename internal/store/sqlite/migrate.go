@@ -63,6 +63,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return 0, err
 	}
 
+	if len(migrations) > 0 {
+		maxKnown := migrations[len(migrations)-1].Version
+		for v := range applied {
+			if v > maxKnown {
+				return 0, fmt.Errorf("sqlite: database schema version %d is newer than supported version %d", v, maxKnown)
+			}
+		}
+	}
+
 	count := 0
 	for _, m := range migrations {
 		if applied[m.Version] {

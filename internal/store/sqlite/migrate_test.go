@@ -132,3 +132,28 @@ func TestMigrateValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrateRejectsNewerDatabaseVersion(t *testing.T) {
+	ctx, dbPath := openTestDB(t)
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	// Simulate a database migrated by a newer binary up to version 5.
+	if _, err := Migrate(ctx, db, []Migration{
+		{Version: 1, Name: "v1", SQL: `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`},
+		{Version: 5, Name: "v5", SQL: `CREATE TABLE t5 (id INTEGER PRIMARY KEY);`},
+	}); err != nil {
+		t.Fatalf("seed Migrate failed: %v", err)
+	}
+
+	// An older binary knowing only up to version 3 must fail closed.
+	if _, err := Migrate(ctx, db, []Migration{
+		{Version: 1, Name: "v1", SQL: `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`},
+		{Version: 3, Name: "v3", SQL: `CREATE TABLE t3 (id INTEGER PRIMARY KEY);`},
+	}); err == nil {
+		t.Fatal("expected error when database version (5) exceeds supported version (3), got nil")
+	}
+}

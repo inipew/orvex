@@ -8,7 +8,27 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
+
+type secretStringer struct {
+	val string
+}
+
+func (s secretStringer) String() string {
+	return s.val
+}
+
+type secretObjectMarshaler struct {
+	token string
+	safe  string
+}
+
+func (o secretObjectMarshaler) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	enc.AddString("bot_token", o.token)
+	enc.AddString("status", o.safe)
+	return nil
+}
 
 func TestIsSensitiveFieldName(t *testing.T) {
 	cases := []struct {
@@ -61,13 +81,20 @@ func TestLoggerRedaction(t *testing.T) {
 		"authkey-bytes-xyz",
 		"bearer-secret-999",
 		"+628123456789",
+		"raw-bytestring-without-kv",
+		"raw-stringer-credential",
+		"obj-marshaler-secret-xyz",
 	}
 
 	logger.Info("startup check token=s3cr3t-tok-value",
 		zap.String("BOT_TOKEN", "s3cr3t-tok-value"),
 		zap.String("User_Password", "hunter2-pass"),
 		zap.ByteString("auth_key", []byte("authkey-bytes-xyz")),
+		zap.ByteString("payload", []byte("raw-bytestring-without-kv")),
 		zap.Binary("raw_blob", []byte("authkey-bytes-xyz")),
+		zap.Stringer("neutral_info", secretStringer{val: "raw-stringer-credential"}),
+		zap.Object("neutral_obj", secretObjectMarshaler{token: "obj-marshaler-secret-xyz", safe: "ok"}),
+		zap.Field{Key: "neutral_unknown_type", Type: zapcore.FieldType(250), String: "should-redact"},
 		zap.Error(errors.New("dial failed: api_hash=deadbeef-api-hash Authorization: Bearer bearer-secret-999")),
 		zap.Any("nested_map", map[string]any{
 			"phone_number": "+628123456789",
@@ -99,6 +126,19 @@ func TestLoggerRedaction(t *testing.T) {
 	}
 	if parsed["BOT_TOKEN"] != redactedValue {
 		t.Fatalf("expected BOT_TOKEN redacted, got %v", parsed["BOT_TOKEN"])
+	}
+	if parsed["payload"] != redactedValue {
+		t.Fatalf("expected neutral ByteString payload redacted, got %v", parsed["payload"])
+	}
+	if parsed["neutral_info"] != redactedValue {
+		t.Fatalf("expected neutral Stringer redacted, got %v", parsed["neutral_info"])
+	}
+	if parsed["neutral_unknown_type"] != redactedValue {
+		t.Fatalf("expected unknown FieldType redacted, got %v", parsed["neutral_unknown_type"])
+	}
+	obj, ok := parsed["neutral_obj"].(map[string]any)
+	if !ok || obj["bot_token"] != redactedValue || obj["status"] != "ok" {
+		t.Fatalf("unexpected neutral_obj sanitization: %v", parsed["neutral_obj"])
 	}
 }
 

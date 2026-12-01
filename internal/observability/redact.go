@@ -176,24 +176,40 @@ func sanitizeField(f zapcore.Field) zapcore.Field {
 		return zap.String(f.Key, redactedValue)
 	}
 	switch f.Type {
+	case zapcore.SkipType, zapcore.NamespaceType:
+		return f
+	case zapcore.BoolType,
+		zapcore.Int64Type, zapcore.Int32Type, zapcore.Int16Type, zapcore.Int8Type,
+		zapcore.Uint64Type, zapcore.Uint32Type, zapcore.Uint16Type, zapcore.Uint8Type, zapcore.UintptrType,
+		zapcore.Float64Type, zapcore.Float32Type,
+		zapcore.Complex128Type, zapcore.Complex64Type,
+		zapcore.DurationType, zapcore.TimeType, zapcore.TimeFullType:
+		return f
 	case zapcore.StringType:
 		return zap.String(f.Key, SanitizeText(f.String))
-	case zapcore.ByteStringType:
-		if b, ok := f.Interface.([]byte); ok {
-			return zap.String(f.Key, SanitizeText(string(b)))
-		}
-		return zap.String(f.Key, redactedValue)
-	case zapcore.BinaryType:
-		return zap.String(f.Key, redactedValue)
 	case zapcore.ErrorType:
 		if err, ok := f.Interface.(error); ok && err != nil {
 			return zap.String(f.Key, SanitizeText(err.Error()))
 		}
 		return zap.String(f.Key, "<nil>")
-	case zapcore.ReflectType, zapcore.ObjectMarshalerType, zapcore.ArrayMarshalerType:
+	case zapcore.ByteStringType, zapcore.BinaryType, zapcore.StringerType, zapcore.InlineMarshalerType:
+		// Fail closed: raw bytes, arbitrary fmt.Stringer, and inline marshalers
+		// may emit unannotated secrets without key=value patterns.
+		return zap.String(f.Key, redactedValue)
+	case zapcore.ObjectMarshalerType:
+		if om, ok := f.Interface.(zapcore.ObjectMarshaler); ok && om != nil {
+			enc := zapcore.NewMapObjectEncoder()
+			if err := om.MarshalLogObject(enc); err != nil {
+				return zap.String(f.Key, redactedValue)
+			}
+			return zap.Any(f.Key, sanitizeValue(enc.Fields, 0))
+		}
+		return zap.String(f.Key, redactedValue)
+	case zapcore.ReflectType, zapcore.ArrayMarshalerType:
 		return zap.Any(f.Key, sanitizeValue(f.Interface, 0))
 	default:
-		return f
+		// Fail closed on UnknownType or any unrecognized FieldType.
+		return zap.String(f.Key, redactedValue)
 	}
 }
 
