@@ -61,6 +61,7 @@ type PMPeerState struct {
 	WarnCount     int
 	LastWarnAt    int64
 	LastWarnMsgID int
+	LastWarnSent  bool
 	ExpiresAt     int64
 	UpdatedAt     int64
 }
@@ -162,12 +163,14 @@ func (s *SQLiteStore) GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUni
 
 	var out PMPeerState
 	var statusStr string
+	var lastWarnSentInt int
 	err := s.pools.Reader.QueryRowContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND peer_id = ?`,
 		ownerUserID, peerID,
-	).Scan(&out.OwnerUserID, &out.PeerID, &statusStr, &out.WarnCount, &out.LastWarnAt, &out.LastWarnMsgID, &out.ExpiresAt, &out.UpdatedAt)
+	).Scan(&out.OwnerUserID, &out.PeerID, &statusStr, &out.WarnCount, &out.LastWarnAt, &out.LastWarnMsgID, &lastWarnSentInt, &out.ExpiresAt, &out.UpdatedAt)
+	out.LastWarnSent = lastWarnSentInt == 1
 	if errors.Is(err, sql.ErrNoRows) {
 		return PMPeerState{}, false, nil
 	}
@@ -269,13 +272,14 @@ func (s *SQLiteStore) SetPMPeerStatus(ctx context.Context, ownerUserID, peerID i
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at)
-		 VALUES (?, ?, ?, 0, 0, 0, ?, ?)
+		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at)
+		 VALUES (?, ?, ?, 0, 0, 0, 0, ?, ?)
 		 ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
 			status           = excluded.status,
 			warn_count       = 0,
 			last_warn_at     = 0,
 			last_warn_msg_id = 0,
+			last_warn_sent   = 0,
 			expires_at       = excluded.expires_at,
 			updated_at       = excluded.updated_at`,
 		ownerUserID, peerID, string(status), expiresAt, nowUnix,
@@ -339,13 +343,15 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 
 	var cur PMPeerState
 	var statusStr string
+	var lastWarnSentInt int
 	exists := true
 	err = tx.QueryRowContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND peer_id = ?`,
 		ownerUserID, peerID,
-	).Scan(&cur.OwnerUserID, &cur.PeerID, &statusStr, &cur.WarnCount, &cur.LastWarnAt, &cur.LastWarnMsgID, &cur.ExpiresAt, &cur.UpdatedAt)
+	).Scan(&cur.OwnerUserID, &cur.PeerID, &statusStr, &cur.WarnCount, &cur.LastWarnAt, &cur.LastWarnMsgID, &lastWarnSentInt, &cur.ExpiresAt, &cur.UpdatedAt)
+	cur.LastWarnSent = lastWarnSentInt == 1
 	if errors.Is(err, sql.ErrNoRows) {
 		exists = false
 	} else if err != nil {
@@ -395,13 +401,14 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
 		 ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
 			status           = excluded.status,
 			warn_count       = excluded.warn_count,
 			last_warn_at     = excluded.last_warn_at,
 			last_warn_msg_id = excluded.last_warn_msg_id,
+			last_warn_sent   = 0,
 			expires_at       = excluded.expires_at,
 			updated_at       = excluded.updated_at`,
 		ownerUserID, peerID, string(nextStatus), nextWarns, nowUnix, msgID, nextExpires, nowUnix,
@@ -419,7 +426,28 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 		WarnCount:     nextWarns,
 		LastWarnAt:    nowUnix,
 		LastWarnMsgID: msgID,
+		LastWarnSent:  false,
 		ExpiresAt:     nextExpires,
 		UpdatedAt:     nowUnix,
 	}, false, nil
+}
+
+// MarkPMWarningSent records that the warning reply for msgID was successfully
+// delivered to Telegram, preventing duplicate warning RPCs on update replay.
+func (s *SQLiteStore) MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error {
+	if ctx == nil {
+		return errors.New("appstore: ctx must not be nil")
+	}
+	if ownerUserID <= 0 || peerID <= 0 || msgID <= 0 {
+		return nil
+	}
+	if _, err := s.pools.Writer.ExecContext(ctx,
+		`UPDATE pmpermit_peers
+		 SET last_warn_sent = 1, updated_at = ?
+		 WHERE owner_user_id = ? AND peer_id = ? AND last_warn_msg_id = ?`,
+		nowUnix, ownerUserID, peerID, msgID,
+	); err != nil {
+		return fmt.Errorf("appstore: mark pmpermit warning sent: %w", err)
+	}
+	return nil
 }

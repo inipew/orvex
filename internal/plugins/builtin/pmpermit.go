@@ -26,6 +26,7 @@ type PMPermitStore interface {
 	SetPMPeerStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.PMPeerStatus, nowUnix int64, ttl time.Duration) error
 	DeletePMPeer(ctx context.Context, ownerUserID, peerID int64) error
 	RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, msgID, maxWarns int, nowUnix int64, ttl time.Duration) (appstore.PMPeerState, bool, error)
+	MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error
 }
 
 // PMPermitController coordinates PM Permit commands and incoming private-message checks.
@@ -236,7 +237,7 @@ func (p *PMPermitController) CheckIncomingPM(
 	}
 
 	nowUnix := p.nowFn().Unix()
-	st, _, err := p.store.RecordPMWarning(ctx, selfID, senderID, msgID, cfg.MaxWarns, nowUnix, appstore.DefaultPMPeerTTL)
+	st, replayed, err := p.store.RecordPMWarning(ctx, selfID, senderID, msgID, cfg.MaxWarns, nowUnix, appstore.DefaultPMPeerTTL)
 	if err != nil {
 		if p.logger != nil {
 			p.logger.Warn("pmpermit record warning failed", zap.Error(err))
@@ -251,6 +252,10 @@ func (p *PMPermitController) CheckIncomingPM(
 		// Locally suppressed peer: do not send reply spam, do not run commands/AFK.
 		return false, nil
 	default:
+		if replayed && st.LastWarnSent {
+			// Warning for this exact msgID was already delivered: suppress duplicate RPC.
+			return false, nil
+		}
 		resp, rErr := getResponder()
 		if rErr != nil || resp == nil {
 			return false, rErr
@@ -262,6 +267,9 @@ func (p *PMPermitController) CheckIncomingPM(
 		reply := fmt.Sprintf("%s\n(Warning %d/%d)", notice, st.WarnCount, cfg.MaxWarns)
 		if _, sErr := resp.Reply(ctx, truncateHelpOutput(reply)); sErr != nil {
 			return false, sErr
+		}
+		if mErr := p.store.MarkPMWarningSent(ctx, selfID, senderID, msgID, p.nowFn().Unix()); mErr != nil && p.logger != nil {
+			p.logger.Warn("pmpermit mark warning sent failed", zap.Error(mErr))
 		}
 		return false, nil
 	}

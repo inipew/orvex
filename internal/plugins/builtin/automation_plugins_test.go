@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -600,5 +601,113 @@ func TestAFKReplyToOwnerAndCooldownFailureRetry(t *testing.T) {
 	}
 	if len(groupReplies) != 2 || !strings.Contains(groupReplies[1], "busy") {
 		t.Fatalf("expected AFK reply for ReplyFrom=owner, got %v", groupReplies)
+	}
+}
+
+type failingRecordPMStore struct {
+	*appstore.SQLiteStore
+	err error
+}
+
+func (f *failingRecordPMStore) RecordPMWarning(
+	ctx context.Context,
+	ownerUserID, peerID int64,
+	msgID, maxWarns int,
+	nowUnix int64,
+	ttl time.Duration,
+) (appstore.PMPeerState, bool, error) {
+	return appstore.PMPeerState{}, false, f.err
+}
+
+func TestPMPermitReplayRPCDeliveryAndFailureIdempotency(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 3, "Please wait for approval.", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	// 1. Successful RPC delivery: replaying the same msgID suppresses duplicate Reply RPC.
+	const peer1 int64 = 301
+	peerKey1 := runtime.PeerKey{Kind: runtime.PeerUser, ID: peer1}
+	resp1 := &failingReplyResponder{}
+	allowed, err := env.pmpermit.CheckIncomingPM(ctx, ownerID, peer1, 10, false, peerKey1, func() (runtime.Responder, error) {
+		return resp1, nil
+	})
+	if err != nil || allowed {
+		t.Fatalf("initial warn = (%v, %v), want (false, nil)", allowed, err)
+	}
+	if len(resp1.replies) != 1 {
+		t.Fatalf("expected 1 warning reply, got %d", len(resp1.replies))
+	}
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer1, 10, false, peerKey1, func() (runtime.Responder, error) {
+		return resp1, nil
+	})
+	if err != nil || allowed {
+		t.Fatalf("replay after delivered warn = (%v, %v), want (false, nil)", allowed, err)
+	}
+	if len(resp1.replies) != 1 {
+		t.Fatalf("replay must suppress duplicate Reply RPC, got %d replies", len(resp1.replies))
+	}
+	st1, found, err := env.store.GetPMPeer(ctx, ownerID, peer1, 1001)
+	if err != nil || !found || st1.WarnCount != 1 || !st1.LastWarnSent {
+		t.Fatalf("peer1 state = (%+v, %v, %v), want warn_count=1 LastWarnSent=true", st1, found, err)
+	}
+
+	// 2. Failed RPC delivery: 1st call returns RPC error (warn_count=1, LastWarnSent=false);
+	// replay delivers warning without incrementing warn_count; 3rd replay suppresses duplicate RPC.
+	const peer2 int64 = 302
+	peerKey2 := runtime.PeerKey{Kind: runtime.PeerUser, ID: peer2}
+	resp2 := &failingReplyResponder{failNext: true}
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer2, 11, false, peerKey2, func() (runtime.Responder, error) {
+		return resp2, nil
+	})
+	if err == nil || allowed {
+		t.Fatalf("failed RPC warn = (%v, %v), want (false, rpc error)", allowed, err)
+	}
+	if len(resp2.replies) != 0 {
+		t.Fatalf("expected 0 delivered replies on RPC failure, got %d", len(resp2.replies))
+	}
+	st2, found, err := env.store.GetPMPeer(ctx, ownerID, peer2, 1002)
+	if err != nil || !found || st2.WarnCount != 1 || st2.LastWarnSent {
+		t.Fatalf("peer2 state after RPC failure = (%+v, %v, %v), want warn_count=1 LastWarnSent=false", st2, found, err)
+	}
+
+	resp2.failNext = false
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer2, 11, false, peerKey2, func() (runtime.Responder, error) {
+		return resp2, nil
+	})
+	if err != nil || allowed {
+		t.Fatalf("replay after failed RPC = (%v, %v), want (false, nil)", allowed, err)
+	}
+	if len(resp2.replies) != 1 {
+		t.Fatalf("expected replay to deliver missed warning once, got %d replies", len(resp2.replies))
+	}
+	st2, found, err = env.store.GetPMPeer(ctx, ownerID, peer2, 1003)
+	if err != nil || !found || st2.WarnCount != 1 || !st2.LastWarnSent {
+		t.Fatalf("peer2 state after replay delivery = (%+v, %v, %v), want warn_count=1 LastWarnSent=true", st2, found, err)
+	}
+
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer2, 11, false, peerKey2, func() (runtime.Responder, error) {
+		return resp2, nil
+	})
+	if err != nil || allowed {
+		t.Fatalf("3rd replay after delivery = (%v, %v), want (false, nil)", allowed, err)
+	}
+	if len(resp2.replies) != 1 {
+		t.Fatalf("3rd replay must suppress duplicate RPC, got %d replies", len(resp2.replies))
+	}
+
+	// 3. Persistence failure in RecordPMWarning returns distinguishable error.
+	persistErr := errors.New("sqlite busy")
+	_, failCtrl, err := NewPMPermitPlugin(env.reg, &failingRecordPMStore{SQLiteStore: env.store, err: persistErr}, env.store, nil)
+	if err != nil {
+		t.Fatalf("NewPMPermitPlugin: %v", err)
+	}
+	allowed, err = failCtrl.CheckIncomingPM(ctx, ownerID, 303, 12, false, runtime.PeerKey{Kind: runtime.PeerUser, ID: 303}, func() (runtime.Responder, error) {
+		return &failingReplyResponder{}, nil
+	})
+	if !errors.Is(err, persistErr) || allowed {
+		t.Fatalf("persistence error = (%v, %v), want (false, %v)", allowed, err, persistErr)
 	}
 }

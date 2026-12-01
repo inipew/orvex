@@ -104,18 +104,30 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 	}
 
 	// 2. Warning progression -> maxWarns=2 sends 2 warnings, 3rd triggers local blocked.
-	// Also verify C2 replay idempotency (replaying same msgID does NOT increment warn_count).
+	// Also verify C2 replay idempotency (replaying same msgID does NOT increment warn_count,
+	// and MarkPMWarningSent persists LastWarnSent until a newer msgID is recorded).
 	p1, rep1, err := store.RecordPMWarning(ctx, ownerID, 2001, 10, 2, 1000, time.Hour)
-	if err != nil || rep1 || p1.Status != PMStatusPending || p1.WarnCount != 1 {
+	if err != nil || rep1 || p1.Status != PMStatusPending || p1.WarnCount != 1 || p1.LastWarnSent {
 		t.Fatalf("warn 1 = (%+v, %v, %v)", p1, rep1, err)
 	}
-	p1Replay, rep1Replay, err := store.RecordPMWarning(ctx, ownerID, 2001, 10, 2, 1001, time.Hour)
-	if err != nil || !rep1Replay || p1Replay.Status != PMStatusPending || p1Replay.WarnCount != 1 {
-		t.Fatalf("warn 1 replay = (%+v, %v, %v), want replayed=true warn_count=1", p1Replay, rep1Replay, err)
+	if err := store.MarkPMWarningSent(ctx, ownerID, 2001, 10, 1001); err != nil {
+		t.Fatalf("MarkPMWarningSent(10): %v", err)
 	}
-	p2, rep2, err := store.RecordPMWarning(ctx, ownerID, 2001, 11, 2, 1010, time.Hour)
-	if err != nil || rep2 || p2.Status != PMStatusPending || p2.WarnCount != 2 {
-		t.Fatalf("warn 2 = (%+v, %v, %v)", p2, rep2, err)
+	p1Replay, rep1Replay, err := store.RecordPMWarning(ctx, ownerID, 2001, 10, 2, 1002, time.Hour)
+	if err != nil || !rep1Replay || p1Replay.Status != PMStatusPending || p1Replay.WarnCount != 1 || !p1Replay.LastWarnSent {
+		t.Fatalf("warn 1 replay = (%+v, %v, %v), want replayed=true warn_count=1 LastWarnSent=true", p1Replay, rep1Replay, err)
+	}
+	// Stale msgID must not overwrite LastWarnSent=true; a newer msgID=11 must reset LastWarnSent=false.
+	if err := store.MarkPMWarningSent(ctx, ownerID, 2001, 9, 1002); err != nil {
+		t.Fatalf("MarkPMWarningSent(stale 9): %v", err)
+	}
+	p2, rep2, err := store.RecordPMWarning(ctx, ownerID, 2001, 11, 2, 1003, time.Hour)
+	if err != nil || rep2 || p2.Status != PMStatusPending || p2.WarnCount != 2 || p2.LastWarnSent {
+		t.Fatalf("warn 2 (msgID=11) = (%+v, %v, %v), want replayed=false warn_count=2 LastWarnSent=false", p2, rep2, err)
+	}
+	p2Replay, rep2Replay, err := store.RecordPMWarning(ctx, ownerID, 2001, 11, 2, 1010, time.Hour)
+	if err != nil || !rep2Replay || p2Replay.Status != PMStatusPending || p2Replay.WarnCount != 2 || p2Replay.LastWarnSent {
+		t.Fatalf("warn 2 replay = (%+v, %v, %v)", p2Replay, rep2Replay, err)
 	}
 	p3, _, err := store.RecordPMWarning(ctx, ownerID, 2001, 12, 2, 1020, time.Hour)
 	if err != nil || p3.Status != PMStatusBlocked || p3.WarnCount != 2 || p3.ExpiresAt != 0 {
