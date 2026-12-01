@@ -27,7 +27,7 @@ Workstream R0 establishes the reproducible research baseline, repository invento
    - `https://docs.kurigram.org/` (listed in `research.md`) returned `HTTP 403 Forbidden`; Kurigram migrated its documentation domain on `2026-11-29` (commit `d34d1290`) to `https://kurigram.dev/` and `https://docs.kurigram.dev/` (both `HTTP 200`).
    - `https://ultroid.org/`, `https://userge.tech/`, and `https://docs.gotd.dev/` failed DNS resolution (`Name or service not known`), while `https://theuserge.github.io/` and `https://pkg.go.dev/github.com/gotd/td` and `https://ref.gotd.dev/pkg/github.com/gotd/td/tg.html` returned `HTTP 200`. `https://gotd.dev/` returned `HTTP 200` but rendered a Docusaurus `baseUrl` client-side loading warning.
 4. **Licensing Landscape:**
-   - `gotd/td` is licensed under **MIT**, and all 42 direct Go module paths in `gotd/go.mod` (spanning 28 GitHub repositories and 13 non-GitHub module paths) use verified permissive licenses (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `ISC`).
+   - `gotd/td` is licensed under **MIT**, and all 42 direct module entries in `gotd/go.mod` (`29` `github.com/` module paths spanning `28` GitHub repositories because `gotd/log` contributes two module paths, plus `13` non-GitHub module paths; `29 + 13 = 42`) use verified permissive licenses (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `ISC`).
    - `kurigram` and `pyrogram` are licensed under **LGPL-3.0-or-later**; `Userge` is **GPL-3.0**; `Ultroid` is **AGPL-3.0**. ORVEX must not copy source code from these copyleft Python repositories if ORVEX intends to keep permissive or independent licensing.
 
 ### Architecture Neutrality Statement
@@ -209,7 +209,7 @@ Following the R0 rule to **separate repository commit counts from substantive ma
 
 5. **gotd/td (`go.mod`, `_tools/go.mod`, `examples/go.mod`)**
    - **Go Version:** `go 1.26.0` (`gotd/td/go.mod`).
-   - **Direct Dependencies (42 module paths across 28 GitHub repositories + 13 non-GitHub module paths — all verified permissive):**
+   - **Direct Dependencies (42 direct module entries: 29 `github.com/` module paths across 28 GitHub repositories — `gotd/log` provides both `gotd/log` and `gotd/log/logzap` — plus 13 non-GitHub module paths; all verified permissive):**
      - *Core MTProto / TL / Crypto / Binary:* `github.com/gotd/tl` (`v0.4.0`, `MIT`), `github.com/gotd/ige` (`v0.3.0`, `MIT`), `github.com/gotd/getdoc` (`v0.54.0`, `MIT`), `github.com/go-faster/errors` (`v0.8.0`, `BSD-3-Clause`), `github.com/go-faster/jx` (`v1.2.0`, `MIT`), `github.com/go-faster/xor` (`v1.0.0`, `BSD-3-Clause`), `github.com/klauspost/compress` (`v1.19.2`, `BSD-3-Clause`), `github.com/awnumar/memguard` (`v0.23.0`, `Apache-2.0`), `golang.org/x/crypto` (`v0.54.0`, `BSD-3-Clause`).
      - *Transport / Concurrency / Time:* `github.com/coder/websocket` (`v1.8.15`, `ISC`), `nhooyr.io/websocket` (`v1.8.17`, `ISC`), `github.com/refraction-networking/utls` (`v1.8.2`, `BSD-3-Clause`), `github.com/cenkalti/backoff/v4` (`v4.3.0`, `MIT`), `github.com/beevik/ntp` (`v1.5.0`, `BSD-2-Clause`), `golang.org/x/net` (`v0.57.0`, `BSD-3-Clause`), `golang.org/x/sync` (`v0.22.0`, `BSD-3-Clause`).
      - *Observability / Logging:* `go.opentelemetry.io/otel` + subpackages (`v1.47.0`, `Apache-2.0`), `go.uber.org/zap` (`v1.28.0`, `MIT`), `go.uber.org/multierr` (`v1.11.0`, `MIT`), `github.com/gotd/log` + `logzap` (`v0.1.0`/`v0.1.1`, `Apache-2.0`).

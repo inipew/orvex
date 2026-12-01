@@ -18,8 +18,8 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 
 | Workstream | Title | Status | Primary Document(s) |
 |---|---|---|---|
-| **R0** | Research Baseline and Repository Inventory | **Complete (Pending Review)** | [00-research-baseline.md](00-research-baseline.md) |
-| **R1** | Telegram MTProto Fundamentals | Not Started | `01-mtproto-fundamentals.md` *(planned)* |
+| **R0** | Research Baseline and Repository Inventory | **Approved** | [00-research-baseline.md](00-research-baseline.md) |
+| **R1** | Telegram MTProto Fundamentals | **Complete (Pending Review)** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
 | **R2** | Python Client API Research | Not Started | `02-python-client-api-comparison.md` *(planned)* |
 | **R3** | Userbot Feature and UX Research | Not Started | `03-ultroid-feature-ux-study.md`, `04-userge-feature-architecture-study.md` *(planned)* |
 | **R4** | Go MTProto Foundation Research | Not Started | `05-gotd-technical-assessment.md` *(planned)* |
@@ -43,8 +43,8 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 
 | ID | Deliverable | Workstream | Status | Document |
 |---|---|---|---|---|
-| D01 | Research Baseline | R0 | **Complete (Pending Review)** | [00-research-baseline.md](00-research-baseline.md) |
-| D02 | MTProto Fundamentals | R1 | Not Started | — |
+| D01 | Research Baseline | R0 | **Approved** | [00-research-baseline.md](00-research-baseline.md) |
+| D02 | MTProto Fundamentals | R1 | **Complete (Pending Review)** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
 | D03 | Pyrogram/Kurigram Comparison | R2 | Not Started | — |
 | D04 | Ultroid Feature Study | R3 | Not Started | — |
 | D05 | Userge Feature Study | R3 | Not Started | — |
