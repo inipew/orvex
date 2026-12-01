@@ -932,3 +932,52 @@ func TestDispatcherAckDeadlinePostHandlerGuardAndUnknownEnvelope(t *testing.T) {
 	}
 	close(release3)
 }
+
+func TestDispatcherUnknownInnerUpdateClassifiedAndIgnored(t *testing.T) {
+	ctx := context.Background()
+	var classACalls atomic.Int32
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          2,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  time.Second,
+		ClassAHandler: func(_ context.Context, _ WorkItem) error {
+			classACalls.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// Direct classification must return ClassUnknown for unsupported inner updates.
+	if got := classifyUpdate(&tg.UpdateConfig{}); got != ClassUnknown {
+		t.Fatalf("classifyUpdate(UpdateConfig) = %v, want ClassUnknown", got)
+	}
+
+	// Unsupported inner updates inside *tg.Updates and *tg.UpdateShort must be
+	// counted in UnknownInnerUpdates and never reach ClassAHandler or ClassB.
+	if err := d.Handle(ctx, &tg.Updates{
+		Updates: []tg.UpdateClass{&tg.UpdateConfig{}},
+	}); err != nil {
+		t.Fatalf("Handle(*tg.Updates with UpdateConfig): %v", err)
+	}
+	if err := d.Handle(ctx, &tg.UpdateShort{
+		Update: &tg.UpdateConfig{},
+	}); err != nil {
+		t.Fatalf("Handle(*tg.UpdateShort with UpdateConfig): %v", err)
+	}
+
+	if classACalls.Load() != 0 {
+		t.Fatalf("ClassAHandler called %d times for unknown inner updates, want 0", classACalls.Load())
+	}
+	if got := d.Metrics().UnknownInnerUpdates.Load(); got != 2 {
+		t.Fatalf("UnknownInnerUpdates = %d, want 2", got)
+	}
+	if d.Metrics().ClassAAdmitted.Load() != 0 || d.Metrics().ClassBAdmitted.Load() != 0 {
+		t.Fatalf("unexpected admissions: A=%d B=%d", d.Metrics().ClassAAdmitted.Load(), d.Metrics().ClassBAdmitted.Load())
+	}
+}

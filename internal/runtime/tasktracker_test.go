@@ -346,3 +346,40 @@ func TestTaskTrackerPanicRecoveryAndOutcomeMetrics(t *testing.T) {
 		t.Fatalf("TasksPanicked=%d ActiveCount=%d, want (1, 0)", tt.Metrics().TasksPanicked.Load(), tt.ActiveCount())
 	}
 }
+
+func TestTaskTrackerOnTaskDonePanicIsolation(t *testing.T) {
+	ctx := context.Background()
+	callbackEntered := make(chan struct{})
+	tt, err := NewTaskTracker(TaskTrackerConfig{
+		MaxConcurrentTasks: 2,
+		OnTaskDone: func(_ TaskInfo, _ time.Duration, _ error) {
+			close(callbackEntered)
+			panic("callback boom")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTaskTracker: %v", err)
+	}
+
+	if _, err := tt.Go("ok-task", PeerKey{Kind: PeerUser, ID: 1}, func(context.Context) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("Go: %v", err)
+	}
+
+	select {
+	case <-callbackEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnTaskDone")
+	}
+
+	if err := tt.Close(ctx); err != nil {
+		t.Fatalf("Close after callback panic: %v", err)
+	}
+	if tt.Metrics().TasksSucceeded.Load() != 1 {
+		t.Fatalf("TasksSucceeded = %d, want 1", tt.Metrics().TasksSucceeded.Load())
+	}
+	if tt.Metrics().CallbackPanicked.Load() != 1 {
+		t.Fatalf("CallbackPanicked = %d, want 1", tt.Metrics().CallbackPanicked.Load())
+	}
+}

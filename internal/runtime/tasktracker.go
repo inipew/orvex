@@ -25,10 +25,11 @@ type TaskInfo struct {
 
 // TaskTrackerMetrics exposes low-cardinality atomic outcome counters.
 type TaskTrackerMetrics struct {
-	TasksSucceeded atomic.Uint64
-	TasksFailed    atomic.Uint64
-	TasksPanicked  atomic.Uint64
-	TasksCancelled atomic.Uint64
+	TasksSucceeded   atomic.Uint64
+	TasksFailed      atomic.Uint64
+	TasksPanicked    atomic.Uint64
+	TasksCancelled   atomic.Uint64
+	CallbackPanicked atomic.Uint64
 }
 
 // TaskTrackerConfig configures a bounded TaskTracker.
@@ -36,7 +37,12 @@ type TaskTrackerConfig struct {
 	MaxConcurrentTasks int
 	RootCtx            context.Context
 	Logger             *zap.Logger
-	OnTaskDone         func(info TaskInfo, duration time.Duration, err error)
+	// OnTaskDone is invoked synchronously on the task goroutine after metrics
+	// and active task tracking are updated, before Close() unblocks. Callbacks
+	// must be non-blocking, panic-free (panics are recovered and logged), and
+	// MUST NOT call Close() synchronously, which would deadlock waiting for this
+	// task goroutine.
+	OnTaskDone func(info TaskInfo, duration time.Duration, err error)
 }
 
 var (
@@ -183,7 +189,7 @@ func (t *TaskTracker) Go(name string, peer PeerKey, fn func(ctx context.Context)
 				}
 			}
 			if t.onTaskDone != nil {
-				t.onTaskDone(info, duration, err)
+				t.invokeOnTaskDone(info, duration, err)
 			}
 		}()
 
@@ -191,6 +197,22 @@ func (t *TaskTracker) Go(name string, peer PeerKey, fn func(ctx context.Context)
 	}()
 
 	return id, nil
+}
+
+func (t *TaskTracker) invokeOnTaskDone(info TaskInfo, duration time.Duration, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.metrics.CallbackPanicked.Add(1)
+			if t.logger != nil {
+				t.logger.Error("background task OnTaskDone callback panic recovered",
+					zap.String("task", info.Name),
+					zap.Uint8("peer_kind", uint8(info.Peer.Kind)),
+					zap.Stack("stack"),
+				)
+			}
+		}
+	}()
+	t.onTaskDone(info, duration, err)
 }
 
 // Cancel cancels an active task by TaskID, returning true if it was active.

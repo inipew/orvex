@@ -3,6 +3,7 @@ package appstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -167,5 +168,43 @@ func TestAppStoreConfigBoundsAndPeerValidation(t *testing.T) {
 	}
 	if err := store.DisableChat(ctx, runtime.PeerKey{Kind: runtime.PeerChat, ID: -1}, 100); err == nil {
 		t.Fatal("expected DisableChat to reject Peer.ID <= 0")
+	}
+}
+
+func TestAppStoreTotalConfigBounds(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openMigratedAppStore(t)
+
+	if err := store.SetPluginEnabled(ctx, "totalbound", true, 100); err != nil {
+		t.Fatalf("SetPluginEnabled: %v", err)
+	}
+
+	// 1. Total byte budget per plugin (64 KiB).
+	chunk := string(make([]byte, MaxConfigValueBytes))
+	for i := 0; i < 3; i++ {
+		if err := store.SetPluginConfig(ctx, "totalbound", fmt.Sprintf("k%d", i), chunk, 100); err != nil {
+			t.Fatalf("SetPluginConfig k%d: %v", i, err)
+		}
+	}
+	// Updating an existing key within total budget must succeed.
+	if err := store.SetPluginConfig(ctx, "totalbound", "k0", chunk, 101); err != nil {
+		t.Fatalf("updating existing key k0 within budget: %v", err)
+	}
+	// Adding a 4th 16 KiB value pushes total (key+value) over 64 KiB -> ErrConfigLimitExceeded.
+	if err := store.SetPluginConfig(ctx, "totalbound", "k3", chunk, 102); !errors.Is(err, ErrConfigLimitExceeded) {
+		t.Fatalf("exceeding total bytes err = %v, want ErrConfigLimitExceeded", err)
+	}
+
+	// 2. Entry count budget per plugin (64 entries).
+	if err := store.SetPluginEnabled(ctx, "countbound", true, 100); err != nil {
+		t.Fatalf("SetPluginEnabled countbound: %v", err)
+	}
+	for i := 0; i < MaxConfigEntriesPerPlugin; i++ {
+		if err := store.SetPluginConfig(ctx, "countbound", fmt.Sprintf("e%d", i), "1", 100); err != nil {
+			t.Fatalf("SetPluginConfig e%d: %v", i, err)
+		}
+	}
+	if err := store.SetPluginConfig(ctx, "countbound", "overflow", "1", 101); !errors.Is(err, ErrConfigLimitExceeded) {
+		t.Fatalf("exceeding entry count err = %v, want ErrConfigLimitExceeded", err)
 	}
 }

@@ -96,6 +96,14 @@ func RecoveryMW(logger *zap.Logger) Middleware {
 	}
 }
 
+type commandOutcome string
+
+const (
+	outcomeExecuted      commandOutcome = "executed"
+	outcomeSkippedOptOut commandOutcome = "skipped_opt_out"
+	outcomeFailed        commandOutcome = "failed"
+)
+
 // LoggingMW emits redacted structured command execution logs.
 func LoggingMW(logger *zap.Logger) Middleware {
 	return func(next HandlerFunc) HandlerFunc {
@@ -103,15 +111,25 @@ func LoggingMW(logger *zap.Logger) Middleware {
 			start := time.Now()
 			err := next(c)
 			if logger != nil {
+				outcome := outcomeExecuted
+				if err != nil {
+					outcome = outcomeFailed
+				} else if c != nil && c.outcome == outcomeSkippedOptOut {
+					outcome = outcomeSkippedOptOut
+				}
 				fields := []zap.Field{
 					zap.String("command", c.Command),
 					zap.Uint8("peer_kind", uint8(c.Peer.Kind)),
+					zap.String("outcome", string(outcome)),
 					zap.Duration("duration", time.Since(start)),
 				}
-				if err != nil {
+				switch outcome {
+				case outcomeFailed:
 					fields = append(fields, zap.Error(err))
 					logger.Warn("command execution failed", fields...)
-				} else {
+				case outcomeSkippedOptOut:
+					logger.Debug("command skipped due to chat opt-out", fields...)
+				default:
 					logger.Info("command executed", fields...)
 				}
 			}
@@ -127,6 +145,7 @@ func ChatOptOutMW(store PolicyStore) Middleware {
 		return func(c *CommandContext) error {
 			if c.SenderID != c.SelfID {
 				if strings.Contains(strings.ToLower(c.ChatTitle), "#noub") {
+					c.outcome = outcomeSkippedOptOut
 					return nil
 				}
 				if store != nil {
@@ -135,6 +154,7 @@ func ChatOptOutMW(store PolicyStore) Middleware {
 						return err
 					}
 					if disabled {
+						c.outcome = outcomeSkippedOptOut
 						return nil
 					}
 				}

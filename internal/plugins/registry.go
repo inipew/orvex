@@ -127,13 +127,24 @@ type Registry struct {
 }
 
 // NewRegistry validates cfg and constructs a Registry backed by durable store.
+// If cfg.PolicyStore is nil and cfg.Store implements runtime.PolicyStore, it
+// is auto-wired; otherwise NewRegistry fails closed.
 func NewRegistry(cfg RegistryConfig) (*Registry, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("plugins: store must not be nil")
 	}
+	policyStore := cfg.PolicyStore
+	if policyStore == nil {
+		if ps, ok := cfg.Store.(runtime.PolicyStore); ok {
+			policyStore = ps
+		}
+	}
+	if policyStore == nil {
+		return nil, errors.New("plugins: PolicyStore must not be nil (or Store must implement runtime.PolicyStore)")
+	}
 	return &Registry{
 		store:       cfg.Store,
-		policyStore: cfg.PolicyStore,
+		policyStore: policyStore,
 		adminCache:  cfg.AdminCache,
 		logger:      cfg.Logger,
 		plugins:     make(map[string]*pluginEntry),

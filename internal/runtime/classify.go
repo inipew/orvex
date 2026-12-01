@@ -6,8 +6,11 @@ import "github.com/gotd/td/tg"
 type UpdateClass uint8
 
 const (
+	// ClassUnknown indicates an unrecognized/unsupported inner tg.UpdateClass
+	// that must not be routed to ClassAHandler or ClassB shard queues.
+	ClassUnknown UpdateClass = iota
 	// ClassA is high-value interactive/command traffic with bounded synchronous ack.
-	ClassA UpdateClass = iota + 1
+	ClassA
 	// ClassB is ephemeral/telemetry traffic that is shed-only and local-only.
 	ClassB
 )
@@ -24,11 +27,10 @@ type EntityContext struct {
 
 // WorkItem represents a single unpacked update ready for shard routing.
 type WorkItem struct {
-	Class       UpdateClass
-	Peer        PeerKey
-	Update      tg.UpdateClass
-	Entities    EntityContext
-	RawEnvelope tg.UpdatesClass
+	Class    UpdateClass
+	Peer     PeerKey
+	Update   tg.UpdateClass
+	Entities EntityContext
 }
 
 // UnpackEnvelope unpacks a tg.UpdatesClass envelope into classified WorkItems
@@ -57,11 +59,10 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 				continue
 			}
 			items = append(items, WorkItem{
-				Class:       classifyUpdate(inner),
-				Peer:        extractUpdatePeer(inner),
-				Update:      inner,
-				Entities:    entities,
-				RawEnvelope: u,
+				Class:    classifyUpdate(inner),
+				Peer:     extractUpdatePeer(inner),
+				Update:   inner,
+				Entities: entities,
 			})
 		}
 		return false, false, items
@@ -80,11 +81,10 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 				continue
 			}
 			items = append(items, WorkItem{
-				Class:       classifyUpdate(inner),
-				Peer:        extractUpdatePeer(inner),
-				Update:      inner,
-				Entities:    entities,
-				RawEnvelope: u,
+				Class:    classifyUpdate(inner),
+				Peer:     extractUpdatePeer(inner),
+				Update:   inner,
+				Entities: entities,
 			})
 		}
 		return false, false, items
@@ -94,11 +94,10 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 			return false, false, nil
 		}
 		return false, false, []WorkItem{{
-			Class:       classifyUpdate(env.Update),
-			Peer:        extractUpdatePeer(env.Update),
-			Update:      env.Update,
-			Entities:    EntityContext{Date: env.Date},
-			RawEnvelope: u,
+			Class:    classifyUpdate(env.Update),
+			Peer:     extractUpdatePeer(env.Update),
+			Update:   env.Update,
+			Entities: EntityContext{Date: env.Date},
 		}}
 
 	case *tg.UpdateShortMessage:
@@ -120,11 +119,10 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 			peer = PeerKey{Kind: PeerGlobal, ID: 0}
 		}
 		return false, false, []WorkItem{{
-			Class:       ClassA,
-			Peer:        peer,
-			Update:      upd,
-			Entities:    EntityContext{Date: env.Date},
-			RawEnvelope: u,
+			Class:    ClassA,
+			Peer:     peer,
+			Update:   upd,
+			Entities: EntityContext{Date: env.Date},
 		}}
 
 	case *tg.UpdateShortChatMessage:
@@ -146,11 +144,10 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 			peer = PeerKey{Kind: PeerGlobal, ID: 0}
 		}
 		return false, false, []WorkItem{{
-			Class:       ClassA,
-			Peer:        peer,
-			Update:      upd,
-			Entities:    EntityContext{Date: env.Date},
-			RawEnvelope: u,
+			Class:    ClassA,
+			Peer:     peer,
+			Update:   upd,
+			Entities: EntityContext{Date: env.Date},
 		}}
 
 	case *tg.UpdateShortSentMessage:
@@ -165,11 +162,10 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 			PtsCount: env.PtsCount,
 		}
 		return false, false, []WorkItem{{
-			Class:       ClassA,
-			Peer:        PeerKey{Kind: PeerGlobal, ID: 0},
-			Update:      upd,
-			Entities:    EntityContext{Date: env.Date},
-			RawEnvelope: u,
+			Class:    ClassA,
+			Peer:     PeerKey{Kind: PeerGlobal, ID: 0},
+			Update:   upd,
+			Entities: EntityContext{Date: env.Date},
 		}}
 
 	default:
@@ -179,6 +175,12 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []Wo
 
 func classifyUpdate(u tg.UpdateClass) UpdateClass {
 	switch u.(type) {
+	case *tg.UpdateNewMessage,
+		*tg.UpdateEditMessage,
+		*tg.UpdateNewChannelMessage,
+		*tg.UpdateEditChannelMessage,
+		*tg.UpdateBotCallbackQuery:
+		return ClassA
 	case *tg.UpdateUserTyping,
 		*tg.UpdateChatUserTyping,
 		*tg.UpdateChannelUserTyping,
@@ -190,7 +192,7 @@ func classifyUpdate(u tg.UpdateClass) UpdateClass {
 		*tg.UpdateUserStatus:
 		return ClassB
 	default:
-		return ClassA
+		return ClassUnknown
 	}
 }
 

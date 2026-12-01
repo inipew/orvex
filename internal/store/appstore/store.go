@@ -18,6 +18,10 @@ const (
 	MaxConfigKeyBytes = 128
 	// MaxConfigValueBytes bounds plugin_config values (16 KiB).
 	MaxConfigValueBytes = 16 * 1024
+	// MaxConfigEntriesPerPlugin bounds the number of config keys per plugin.
+	MaxConfigEntriesPerPlugin = 64
+	// MaxConfigTotalBytesPerPlugin bounds the total key+value bytes per plugin (64 KiB).
+	MaxConfigTotalBytesPerPlugin = 64 * 1024
 )
 
 var (
@@ -25,6 +29,8 @@ var (
 	ErrPluginNotFound = errors.New("appstore: plugin not found")
 	// ErrConfigTooLarge is returned when a plugin config key or value exceeds size bounds.
 	ErrConfigTooLarge = errors.New("appstore: plugin config key or value exceeds size limit")
+	// ErrConfigLimitExceeded is returned when a plugin's config count or total byte budget is exceeded.
+	ErrConfigLimitExceeded = errors.New("appstore: plugin config entry or total byte limit exceeded")
 )
 
 var _ runtime.PolicyStore = (*SQLiteStore)(nil)
@@ -442,6 +448,20 @@ func (s *SQLiteStore) SetPluginConfig(ctx context.Context, pluginName, key, valu
 	}
 	if err != nil {
 		return fmt.Errorf("appstore: verify plugin %q: %w", pluginName, err)
+	}
+
+	var count int
+	var totalBytes int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0)
+		 FROM plugin_config
+		 WHERE plugin_name = ? AND key != ?`,
+		pluginName, key,
+	).Scan(&count, &totalBytes); err != nil {
+		return fmt.Errorf("appstore: check config bounds %q: %w", pluginName, err)
+	}
+	if count+1 > MaxConfigEntriesPerPlugin || totalBytes+len(key)+len(value) > MaxConfigTotalBytesPerPlugin {
+		return ErrConfigLimitExceeded
 	}
 
 	if _, err := tx.ExecContext(ctx,

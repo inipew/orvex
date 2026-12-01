@@ -10,6 +10,8 @@ import (
 
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestParseCommandPrefixesQuotesAndFlags(t *testing.T) {
@@ -675,4 +677,54 @@ func TestValidateFlagSpecsAndAdminCacheWaiterDecrement(t *testing.T) {
 		t.Fatalf("InflightWaiters after caller cancel = %d, want 0", got)
 	}
 	close(release)
+}
+
+func TestChatOptOutMWLogsSkippedOutcome(t *testing.T) {
+	ctx := context.Background()
+	core, logs := observer.New(zap.DebugLevel)
+	logger := zap.New(core)
+	store := &fakePolicyStore{
+		disabledChats: map[PeerKey]bool{
+			{Kind: PeerChat, ID: 99}: true,
+		},
+	}
+
+	var ran atomic.Int32
+	chain := BuildCommandChain(
+		CommandPolicy{Name: "ping", AllowedScopes: ScopeGroup, Public: true},
+		store,
+		nil,
+		logger,
+		func(_ *CommandContext) error {
+			ran.Add(1)
+			return nil
+		},
+	)
+
+	// 1. Disabled chat via PolicyStore -> skipped_opt_out (not "executed").
+	if err := chain(&CommandContext{Ctx: ctx, SelfID: 1, SenderID: 200, Peer: PeerKey{Kind: PeerChat, ID: 99}, Command: "ping"}); err != nil {
+		t.Fatalf("disabled chat err = %v, want nil", err)
+	}
+	// 2. #noub chat title -> skipped_opt_out.
+	if err := chain(&CommandContext{Ctx: ctx, SelfID: 1, SenderID: 200, Peer: PeerKey{Kind: PeerChat, ID: 100}, ChatTitle: "Chat #noub", Command: "ping"}); err != nil {
+		t.Fatalf("#noub chat err = %v, want nil", err)
+	}
+	// 3. Normal chat -> executed.
+	if err := chain(&CommandContext{Ctx: ctx, SelfID: 1, SenderID: 200, Peer: PeerKey{Kind: PeerChat, ID: 101}, Command: "ping"}); err != nil {
+		t.Fatalf("normal chat err = %v, want nil", err)
+	}
+
+	if ran.Load() != 1 {
+		t.Fatalf("handler ran %d times, want 1", ran.Load())
+	}
+	entries := logs.All()
+	if len(entries) != 3 {
+		t.Fatalf("log entries = %d, want 3", len(entries))
+	}
+	for i, wantOutcome := range []string{"skipped_opt_out", "skipped_opt_out", "executed"} {
+		got := entries[i].ContextMap()["outcome"]
+		if got != wantOutcome {
+			t.Fatalf("entry[%d] outcome = %v, want %q", i, got, wantOutcome)
+		}
+	}
 }

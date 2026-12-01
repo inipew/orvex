@@ -312,3 +312,22 @@ func TestRegistryHydrationFailurePersistenceAndConcurrentMutations(t *testing.T)
 		t.Fatalf("persisted state not restored after DB reopen: %+v", res2)
 	}
 }
+
+func TestRegistryPolicyStoreRequirementAndAutoWire(t *testing.T) {
+	store, _, _ := openRegistryDeps(t)
+
+	// Store implements runtime.PolicyStore, so PolicyStore: nil auto-wires.
+	reg, err := NewRegistry(RegistryConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRegistry auto-wire: %v", err)
+	}
+	if reg.policyStore == nil {
+		t.Fatal("expected PolicyStore to be auto-wired from Store")
+	}
+
+	// Store that does NOT implement runtime.PolicyStore with PolicyStore: nil must fail.
+	fStore := &failingStore{}
+	if _, err := NewRegistry(RegistryConfig{Store: fStore}); err == nil {
+		t.Fatal("expected NewRegistry to reject nil PolicyStore when Store does not implement runtime.PolicyStore")
+	}
+}

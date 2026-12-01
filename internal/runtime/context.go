@@ -25,4 +25,6 @@ type CommandContext struct {
 	Entities    EntityContext
 	Responder   Responder
 	Logger      *zap.Logger
+
+	outcome commandOutcome
 }
