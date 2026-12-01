@@ -53,6 +53,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.PeerStorage == nil {
 		return nil, errors.New("tgadapter: PeerStorage must not be nil")
 	}
+	if cfg.PeerCache == nil {
+		return nil, errors.New("tgadapter: PeerCache must not be nil (bounded cache required)")
+	}
 	if cfg.UpdateStorage == nil {
 		return nil, errors.New("tgadapter: UpdateStorage must not be nil")
 	}

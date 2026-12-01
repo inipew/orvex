@@ -65,6 +65,19 @@ func TestNewRunnerValidationAndConstruction(t *testing.T) {
 		t.Fatal("expected validation error for empty RunnerConfig")
 	}
 
+	// Nil PeerCache must be rejected (no silent fallback to gotd InmemoryCache).
+	if _, err := NewRunner(RunnerConfig{
+		AppID:          12345,
+		AppHash:        "0123456789abcdef",
+		SessionStorage: sess,
+		PeerStorage:    ps,
+		PeerCache:      nil,
+		UpdateStorage:  us,
+		UpdateHandler:  nopHandler,
+	}); err == nil {
+		t.Fatal("expected error when PeerCache is nil")
+	}
+
 	r, err := NewRunner(RunnerConfig{
 		AppID:          12345,
 		AppHash:        "0123456789abcdef",
