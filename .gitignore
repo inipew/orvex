@@ -1,0 +1,29 @@
+# Binaries and build outputs
+/orvex
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local databases and WAL artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Sensitive local config and session files
+.env
+.env.*
+*.session
+*.key
+
+# Temporary and editor files
+*.tmp
+*.swp
+*~
+.DS_Store
