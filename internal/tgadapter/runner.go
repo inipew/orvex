@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
@@ -14,6 +15,32 @@ import (
 )
 
 const defaultMaxChannelDiffConcurrency = 4
+
+// LifecycleState represents the observable lifecycle state of Runner.
+type LifecycleState string
+
+const (
+	// StateStopped indicates no updates.Manager.Run execution is active.
+	StateStopped LifecycleState = "stopped"
+	// StateStarting indicates Manager.Run has been entered and is executing pre-OnStart setup.
+	StateStarting LifecycleState = "starting"
+	// StateInitialized indicates gotd's OnStart callback has been reached for the active generation.
+	// It does not claim gotd's internal state.Run select loop has already entered execution.
+	StateInitialized LifecycleState = "initialized"
+	// StateStopping indicates shutdown/cancellation has been requested and Runner is waiting for Run to return.
+	StateStopping LifecycleState = "stopping"
+)
+
+var (
+	// ErrRunnerBusy is returned when a lifecycle start/restart is attempted while another
+	// incompatible lifecycle state or restart operation is already active.
+	ErrRunnerBusy = errors.New("tgadapter: runner is busy or not stopped")
+	// ErrShutdownTimeout is returned when StopUpdates or RestartUpdates times out waiting
+	// for the active updates.Manager.Run call to exit.
+	ErrShutdownTimeout = errors.New("tgadapter: timed out waiting for updates manager shutdown")
+)
+
+type updatesRunFunc func(ctx context.Context, mgr *updates.Manager, api updates.API, userID int64, opt updates.AuthOptions) error
 
 // RunnerConfig configures the thin gotd/td lifecycle adapter.
 type RunnerConfig struct {
@@ -35,12 +62,26 @@ type RunnerConfig struct {
 type Runner struct {
 	cfg             RunnerConfig
 	client          *telegram.Client
-	updates         *updates.Manager
 	peers           *peers.Manager
 	maxChannelDiffs int
+	runMgr          updatesRunFunc
+
+	// mu protects all lifecycle state transitions, readiness flags, generation
+	// counters, and active manager publication. mu is never held across
+	// updates.Manager.Run or while waiting for activeDone.
+	mu                  sync.Mutex
+	state               LifecycleState
+	dispatcherAccepting bool
+	activeGen           uint64
+	nextGen             uint64
+	activeMgr           *updates.Manager
+	initialMgrUsed      bool
+	activeCancel        context.CancelFunc
+	activeDone          chan struct{}
+	restartInProgress   bool
 }
 
-// NewRunner validates cfg and constructs the gotd Client and updates.Manager
+// NewRunner validates cfg and constructs the gotd Client and initial updates.Manager
 // with BeforeRunDrop and StopOnApplyError: true.
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.AppID <= 0 {
@@ -73,25 +114,18 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	r := &Runner{
 		cfg:             cfg,
 		maxChannelDiffs: maxChDiff,
+		state:           StateStopped,
+		runMgr: func(ctx context.Context, mgr *updates.Manager, api updates.API, userID int64, opt updates.AuthOptions) error {
+			return mgr.Run(ctx, api, userID, opt)
+		},
 	}
 
-	// Build client first so we have *tg.Client to wire peers.Manager.
 	opts := cfg.ClientOptions
 	opts.SessionStorage = cfg.SessionStorage
 	if cfg.FloodWait != nil {
 		opts.Middlewares = append([]telegram.Middleware{cfg.FloodWait}, opts.Middlewares...)
 	}
-
-	// Placeholder handler replaced once updates.Manager is constructed;
-	// telegram.Client reads opt.UpdateHandler in NewClient, so we wrap via a
-	// stable delegating handler.
-	var updMgr *updates.Manager
-	opts.UpdateHandler = telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
-		if updMgr == nil {
-			return nil
-		}
-		return updMgr.Handle(ctx, u)
-	})
+	opts.UpdateHandler = telegram.UpdateHandlerFunc(r.dispatchIncoming)
 
 	r.client = telegram.NewClient(cfg.AppID, cfg.AppHash, opts)
 
@@ -101,8 +135,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}.Build(r.client.API())
 	r.peers = peersMgr
 
-	updMgr = updates.New(NewUpdatesConfig(cfg.UpdateHandler, cfg.UpdateStorage, peersMgr, maxChDiff))
-	r.updates = updMgr
+	r.activeMgr = updates.New(NewUpdatesConfig(cfg.UpdateHandler, cfg.UpdateStorage, peersMgr, maxChDiff))
 
 	return r, nil
 }
@@ -132,13 +165,73 @@ func NewUpdatesConfig(
 	return cfg
 }
 
-// UpdatesConfig returns a copy of the approved updates.Config settings used by
-// this Runner for inspection and verification.
+// State returns the current observable Runner lifecycle state.
+func (r *Runner) State() LifecycleState {
+	if r == nil {
+		return StateStopped
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state
+}
+
+// Generation returns the active published updates.Manager generation.
+func (r *Runner) Generation() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeGen
+}
+
+// SetDispatcherAccepting sets the Dispatcher readiness half of the combined
+// incoming-update gate (runnerState == initialized && dispatcherAccepting).
+func (r *Runner) SetDispatcherAccepting(accepting bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.dispatcherAccepting = accepting
+	r.mu.Unlock()
+}
+
+// IsReady reports whether both Runner (StateInitialized) and Dispatcher
+// (dispatcherAccepting) are ready to accept incoming updates.
+func (r *Runner) IsReady() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state == StateInitialized && r.dispatcherAccepting
+}
+
+func (r *Runner) dispatchIncoming(ctx context.Context, u tg.UpdatesClass) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	ready := r.state == StateInitialized && r.dispatcherAccepting
+	mgr := r.activeMgr
+	r.mu.Unlock()
+
+	if !ready || mgr == nil {
+		// Drop updates arriving while stopped, starting, stopping, or before
+		// Dispatcher readiness, preserving BeforeRunDrop semantics.
+		return nil
+	}
+	return mgr.Handle(ctx, u)
+}
+
+// UpdatesManager returns a race-safe snapshot of the current updates.Manager.
 func (r *Runner) UpdatesManager() *updates.Manager {
 	if r == nil {
 		return nil
 	}
-	return r.updates
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeMgr
 }
 
 // Client returns the underlying gotd telegram.Client.
@@ -147,6 +240,14 @@ func (r *Runner) Client() *telegram.Client {
 		return nil
 	}
 	return r.client
+}
+
+// PeersManager returns the gotd peers.Manager owned by this Runner.
+func (r *Runner) PeersManager() *peers.Manager {
+	if r == nil {
+		return nil
+	}
+	return r.peers
 }
 
 // Run starts the gotd Client, ensures authorization, and runs updates.Manager
@@ -177,24 +278,78 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("tgadapter: fetch self: %w", err)
 		}
 
-		return r.updates.Run(ctx, r.client.API(), self.ID, updates.AuthOptions{
-			IsBot:  self.Bot,
-			Forget: false,
-		})
+		return r.StartUpdates(ctx, r.client.API(), self.ID, self.Bot, nil)
 	})
 }
 
-// PeersManager returns the gotd peers.Manager owned by this Runner.
-func (r *Runner) PeersManager() *peers.Manager {
-	if r == nil {
-		return nil
+// StartUpdates transitions Runner from stopped -> starting -> initialized (at OnStart)
+// and runs an owned updates.Manager with Forget: false. Concurrent StartUpdates calls
+// are rejected deterministically with ErrRunnerBusy.
+func (r *Runner) StartUpdates(
+	ctx context.Context,
+	api updates.API,
+	userID int64,
+	isBot bool,
+	onStart func(context.Context),
+) error {
+	if err := r.validateUpdatesDeps(ctx, api); err != nil {
+		return err
 	}
-	return r.peers
+
+	r.mu.Lock()
+	if r.state != StateStopped || r.restartInProgress {
+		r.mu.Unlock()
+		return ErrRunnerBusy
+	}
+	mgr := r.prepareCandidateManagerLocked()
+	runCtx, cancel, candGen, done := r.enterStartingLocked(ctx)
+	r.mu.Unlock()
+
+	return r.executeManagerRun(runCtx, cancel, mgr, candGen, done, api, userID, isBot, onStart)
 }
 
-// RestartUpdates creates and runs a fresh updates.Manager using the Runner's
-// persistent UpdateStorage, PeersManager, UpdateHandler, and MaxChannelDiffs
-// with BeforeRunDrop, StopOnApplyError: true, and Forget: false.
+// StopUpdates transitions an active Runner to stopping (immediately making IsReady
+// false), cancels the active updates.Manager context, and waits for Run to return
+// bounded by ctx.
+func (r *Runner) StopUpdates(ctx context.Context) error {
+	if r == nil {
+		return errors.New("tgadapter: runner is nil")
+	}
+	if ctx == nil {
+		return errors.New("tgadapter: ctx must not be nil")
+	}
+
+	r.mu.Lock()
+	if r.state == StateStopped {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.state == StateStarting || r.state == StateInitialized {
+		r.state = StateStopping
+	}
+	cancel := r.activeCancel
+	done := r.activeDone
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done == nil {
+		return nil
+	}
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
+	}
+}
+
+// RestartUpdates stops and joins any active updates.Manager, constructs a fresh
+// updates.Manager using the Runner's persistent UpdateStorage, PeersManager,
+// UpdateHandler, and MaxChannelDiffs, and runs it with BeforeRunDrop,
+// StopOnApplyError: true, and Forget: false.
 func (r *Runner) RestartUpdates(
 	ctx context.Context,
 	api updates.API,
@@ -202,10 +357,150 @@ func (r *Runner) RestartUpdates(
 	isBot bool,
 	onStart func(context.Context),
 ) error {
+	if err := r.validateUpdatesDeps(ctx, api); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	if r.restartInProgress {
+		r.mu.Unlock()
+		return ErrRunnerBusy
+	}
+	r.restartInProgress = true
+
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if r.state != StateStopped {
+		if r.state == StateStarting || r.state == StateInitialized {
+			r.state = StateStopping
+		}
+		cancel = r.activeCancel
+		done = r.activeDone
+	}
+	r.mu.Unlock()
+
+	cleanupRestartFlag := func() {
+		r.mu.Lock()
+		r.restartInProgress = false
+		r.mu.Unlock()
+	}
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			cleanupRestartFlag()
+			return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
+		}
+	}
+
+	r.mu.Lock()
+	if r.state != StateStopped {
+		r.mu.Unlock()
+		cleanupRestartFlag()
+		return ErrRunnerBusy
+	}
+	mgr := r.prepareCandidateManagerLocked()
+	runCtx, cancel, candGen, newDone := r.enterStartingLocked(ctx)
+	r.restartInProgress = false
+	r.mu.Unlock()
+
+	return r.executeManagerRun(runCtx, cancel, mgr, candGen, newDone, api, userID, isBot, onStart)
+}
+
+func (r *Runner) validateUpdatesDeps(ctx context.Context, api updates.API) error {
 	if r == nil {
 		return errors.New("tgadapter: runner is nil")
 	}
-	return RestartUpdatesRun(ctx, api, userID, isBot, r.cfg.UpdateHandler, r.cfg.UpdateStorage, r.peers, r.maxChannelDiffs, onStart)
+	if ctx == nil {
+		return errors.New("tgadapter: ctx must not be nil")
+	}
+	if api == nil {
+		return errors.New("tgadapter: api must not be nil")
+	}
+	if r.cfg.UpdateHandler == nil {
+		return errors.New("tgadapter: UpdateHandler must not be nil")
+	}
+	if r.cfg.UpdateStorage == nil {
+		return errors.New("tgadapter: UpdateStorage must not be nil")
+	}
+	if r.peers == nil {
+		return errors.New("tgadapter: PeersManager must not be nil")
+	}
+	return nil
+}
+
+// prepareCandidateManagerLocked returns the initial unstarted manager if it has
+// never been run (clearing activeMgr until OnStart publishes it), or constructs
+// a fresh updates.Manager. Caller must hold r.mu.
+func (r *Runner) prepareCandidateManagerLocked() *updates.Manager {
+	if r.activeMgr != nil && !r.initialMgrUsed {
+		r.initialMgrUsed = true
+		mgr := r.activeMgr
+		r.activeMgr = nil
+		return mgr
+	}
+	return updates.New(NewUpdatesConfig(r.cfg.UpdateHandler, r.cfg.UpdateStorage, r.peers, r.maxChannelDiffs))
+}
+
+// enterStartingLocked transitions Runner to StateStarting and allocates the
+// candidate generation and cancellation/done primitives. Caller must hold r.mu.
+func (r *Runner) enterStartingLocked(ctx context.Context) (context.Context, context.CancelFunc, uint64, chan struct{}) {
+	r.nextGen++
+	candGen := r.nextGen
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	r.state = StateStarting
+	r.activeCancel = cancel
+	r.activeDone = done
+	return runCtx, cancel, candGen, done
+}
+
+func (r *Runner) executeManagerRun(
+	runCtx context.Context,
+	cancel context.CancelFunc,
+	mgr *updates.Manager,
+	candGen uint64,
+	done chan struct{},
+	api updates.API,
+	userID int64,
+	isBot bool,
+	onStart func(context.Context),
+) error {
+	defer func() {
+		cancel()
+		r.mu.Lock()
+		r.state = StateStopped
+		r.activeCancel = nil
+		r.activeDone = nil
+		// Never retain a stopped manager as active after Run exits.
+		if r.activeMgr == mgr {
+			r.activeMgr = nil
+		}
+		r.mu.Unlock()
+		close(done)
+	}()
+
+	err := r.runMgr(runCtx, mgr, api, userID, updates.AuthOptions{
+		IsBot:  isBot,
+		Forget: false,
+		OnStart: func(cbCtx context.Context) {
+			r.mu.Lock()
+			if r.state == StateStarting && r.nextGen == candGen {
+				r.activeMgr = mgr
+				r.activeGen = candGen
+				r.state = StateInitialized
+			}
+			r.mu.Unlock()
+			if onStart != nil {
+				onStart(cbCtx)
+			}
+		},
+	})
+	return err
 }
 
 // RestartUpdatesRun restarts an updates.Manager instance with Forget: false on

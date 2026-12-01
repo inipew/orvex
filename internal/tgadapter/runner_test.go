@@ -252,3 +252,410 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 		t.Fatal("timed out waiting for RestartUpdates cancellation")
 	}
 }
+
+func newTestRunnerForLifecycle(t *testing.T, handler telegram.UpdateHandler) (*Runner, *updatestore.SQLiteStorage) {
+	t.Helper()
+	sess, ps, pc, us := newTestRunnerDeps(t)
+	if handler == nil {
+		handler = telegram.UpdateHandlerFunc(func(_ context.Context, _ tg.UpdatesClass) error { return nil })
+	}
+	r, err := NewRunner(RunnerConfig{
+		AppID:          12345,
+		AppHash:        "0123456789abcdef",
+		SessionStorage: sess,
+		PeerStorage:    ps,
+		PeerCache:      pc,
+		UpdateStorage:  us,
+		UpdateHandler:  handler,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	return r, us
+}
+
+func TestRunnerLifecycleTransitionsAndReadinessSeam(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var handled atomic.Int32
+	handler := telegram.UpdateHandlerFunc(func(_ context.Context, _ tg.UpdatesClass) error {
+		handled.Add(1)
+		return nil
+	})
+	r, us := newTestRunnerForLifecycle(t, handler)
+	const uid int64 = 77
+	if err := us.SetState(ctx, uid, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+
+	// 1. Initial state is stopped, not ready, generation 0.
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("initial State() = %q, want %q", got, StateStopped)
+	}
+	if r.IsReady() {
+		t.Fatal("initial IsReady() must be false")
+	}
+	if got := r.Generation(); got != 0 {
+		t.Fatalf("initial Generation() = %d, want 0", got)
+	}
+
+	// Updates arriving while stopped must be dropped.
+	if err := r.dispatchIncoming(ctx, &tg.UpdateShortMessage{ID: 1, Message: "stopped", Pts: 2, PtsCount: 1, Date: 101}); err != nil {
+		t.Fatalf("dispatchIncoming while stopped: %v", err)
+	}
+	if handled.Load() != 0 {
+		t.Fatalf("expected 0 handled updates while stopped, got %d", handled.Load())
+	}
+
+	// Gate pre-OnStart execution using channels (no sleeps).
+	enteredRun := make(chan struct{})
+	allowOnStart := make(chan struct{})
+	allowExit := make(chan struct{})
+	var seenMgr *updates.Manager
+
+	r.runMgr = func(runCtx context.Context, mgr *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		seenMgr = mgr
+		close(enteredRun)
+		<-allowOnStart
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		<-allowExit
+		return nil
+	}
+
+	r.SetDispatcherAccepting(true)
+
+	startErrCh := make(chan error, 1)
+	onStartCalled := make(chan struct{})
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, tg.NewClient(tgmock.NewRequire(t)), uid, false, func(_ context.Context) {
+			close(onStartCalled)
+		})
+	}()
+
+	<-enteredRun
+
+	// 2 & 3. While in starting (before OnStart): StateStarting, not ready, generation still 0, candidate not published.
+	if got := r.State(); got != StateStarting {
+		t.Fatalf("State() before OnStart = %q, want %q", got, StateStarting)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false while StateStarting")
+	}
+	if got := r.Generation(); got != 0 {
+		t.Fatalf("Generation() before OnStart = %d, want 0", got)
+	}
+	if r.UpdatesManager() != nil {
+		t.Fatal("UpdatesManager() must not publish candidate manager before OnStart")
+	}
+	if err := r.dispatchIncoming(ctx, &tg.UpdateShortMessage{ID: 2, Message: "starting", Pts: 2, PtsCount: 1, Date: 102}); err != nil {
+		t.Fatalf("dispatchIncoming while starting: %v", err)
+	}
+	if handled.Load() != 0 {
+		t.Fatalf("expected 0 handled updates while starting, got %d", handled.Load())
+	}
+
+	// 4. Trigger OnStart -> transitions to initialized, increments generation, publishes manager.
+	close(allowOnStart)
+	<-onStartCalled
+
+	if got := r.State(); got != StateInitialized {
+		t.Fatalf("State() after OnStart = %q, want %q", got, StateInitialized)
+	}
+	if !r.IsReady() {
+		t.Fatal("IsReady() must be true when StateInitialized && dispatcherAccepting")
+	}
+	if got := r.Generation(); got != 1 {
+		t.Fatalf("Generation() after OnStart = %d, want 1", got)
+	}
+	if r.UpdatesManager() != seenMgr || seenMgr == nil {
+		t.Fatal("UpdatesManager() did not publish the active manager at OnStart")
+	}
+
+	// Verify readiness requires BOTH StateInitialized and dispatcherAccepting.
+	r.SetDispatcherAccepting(false)
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false when dispatcherAccepting is false")
+	}
+	r.SetDispatcherAccepting(true)
+	if !r.IsReady() {
+		t.Fatal("IsReady() must be true when dispatcherAccepting is restored")
+	}
+
+	close(allowExit)
+	if err := <-startErrCh; err != nil {
+		t.Fatalf("StartUpdates unexpected error: %v", err)
+	}
+
+	// 7. After Run returns, state is stopped and stopped manager is no longer published.
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() after exit = %q, want %q", got, StateStopped)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false after exit")
+	}
+	if r.UpdatesManager() != nil {
+		t.Fatal("UpdatesManager() must not return stopped manager after exit")
+	}
+}
+
+func TestRunnerStartupFailureBeforeOnStart(t *testing.T) {
+	ctx := context.Background()
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	simErr := errors.New("simulated pre-OnStart failure")
+	r.runMgr = func(_ context.Context, _ *updates.Manager, _ updates.API, _ int64, _ updates.AuthOptions) error {
+		return simErr
+	}
+
+	err := r.StartUpdates(ctx, tg.NewClient(tgmock.NewRequire(t)), 1, false, func(_ context.Context) {
+		t.Fatal("OnStart must not be called on pre-OnStart failure")
+	})
+	if !errors.Is(err, simErr) {
+		t.Fatalf("StartUpdates error = %v, want %v", err, simErr)
+	}
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() after pre-OnStart failure = %q, want %q", got, StateStopped)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false after pre-OnStart failure")
+	}
+	if got := r.Generation(); got != 0 {
+		t.Fatalf("Generation() after pre-OnStart failure = %d, want 0", got)
+	}
+	if r.UpdatesManager() != nil {
+		t.Fatal("UpdatesManager() must not publish failed manager")
+	}
+}
+
+func TestRunnerStopReadinessAndConcurrentCalls(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	onStartDone := make(chan struct{})
+	releaseRun := make(chan struct{})
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		<-runCtx.Done()
+		// Stay in Run until test inspects StateStopping & IsReady()==false.
+		<-releaseRun
+		return runCtx.Err()
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, tg.NewClient(tgmock.NewRequire(t)), 1, false, func(_ context.Context) {
+			close(onStartDone)
+		})
+	}()
+	<-onStartDone
+
+	// 8. Concurrent StartUpdates must be rejected deterministically with ErrRunnerBusy.
+	if err := r.StartUpdates(ctx, tg.NewClient(tgmock.NewRequire(t)), 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("concurrent StartUpdates = %v, want ErrRunnerBusy", err)
+	}
+
+	// 6 & 9. Concurrent StopUpdates calls: readiness becomes false immediately, both wait on activeDone.
+	stopErr1 := make(chan error, 1)
+	stopErr2 := make(chan error, 1)
+	go func() { stopErr1 <- r.StopUpdates(ctx) }()
+	go func() { stopErr2 <- r.StopUpdates(ctx) }()
+
+	// Wait until StopUpdates has transitioned state to StateStopping.
+	for r.State() != StateStopping {
+		// Yield without sleeping.
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must become false immediately when stopping begins")
+	}
+
+	// Uncooperative timeout check: StopUpdates with expired context must report ErrShutdownTimeout.
+	shortCtx, shortCancel := context.WithCancel(ctx)
+	shortCancel()
+	if err := r.StopUpdates(shortCtx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("StopUpdates with cancelled ctx = %v, want ErrShutdownTimeout", err)
+	}
+
+	close(releaseRun)
+	if err := <-stopErr1; err != nil {
+		t.Fatalf("stopErr1 = %v, want nil", err)
+	}
+	if err := <-stopErr2; err != nil {
+		t.Fatalf("stopErr2 = %v, want nil", err)
+	}
+	if err := <-startErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("startErrCh = %v, want context.Canceled", err)
+	}
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() after stop = %q, want %q", got, StateStopped)
+	}
+	// Idempotent stop on already-stopped Runner.
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("StopUpdates on stopped runner = %v, want nil", err)
+	}
+}
+
+func TestRunnerRestartSerializationFreshManagerAndFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	var mgr1, mgr2 *updates.Manager
+	mgr1Started := make(chan struct{})
+	mgr1CanExit := make(chan struct{})
+	mgr1Exited := make(chan struct{})
+	mgr2Started := make(chan struct{})
+	mgr2CanExit := make(chan struct{})
+
+	var callCount atomic.Int32
+	r.runMgr = func(runCtx context.Context, mgr *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		n := callCount.Add(1)
+		switch n {
+		case 1:
+			mgr1 = mgr
+			if opt.OnStart != nil {
+				opt.OnStart(runCtx)
+			}
+			close(mgr1Started)
+			<-runCtx.Done()
+			<-mgr1CanExit
+			close(mgr1Exited)
+			return runCtx.Err()
+		case 2:
+			// Must not start until mgr1 has exited!
+			select {
+			case <-mgr1Exited:
+			default:
+				t.Error("replacement manager started before previous manager Run returned")
+			}
+			mgr2 = mgr
+			if opt.OnStart != nil {
+				opt.OnStart(runCtx)
+			}
+			close(mgr2Started)
+			<-mgr2CanExit
+			return nil
+		default:
+			// Case 3: failed restart before OnStart.
+			return errors.New("simulated restart failure")
+		}
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	<-mgr1Started
+
+	// 10 & 11. Restart waits for mgr1 exit and constructs a fresh mgr2.
+	restartErrCh := make(chan error, 1)
+	go func() {
+		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
+	}()
+
+	// Wait until RestartUpdates initiates stopping on mgr1, then verify a second concurrent
+	// RestartUpdates is rejected with ErrRunnerBusy.
+	for r.State() != StateStopping {
+	}
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("concurrent RestartUpdates = %v, want ErrRunnerBusy", err)
+	}
+
+	close(mgr1CanExit)
+	<-mgr2Started
+
+	if mgr1 == nil || mgr2 == nil || mgr1 == mgr2 {
+		t.Fatalf("expected distinct manager instances across restart, mgr1=%p mgr2=%p", mgr1, mgr2)
+	}
+	if got := r.UpdatesManager(); got != mgr2 {
+		t.Fatalf("UpdatesManager() = %p, want %p", got, mgr2)
+	}
+	if got := r.Generation(); got != 2 {
+		t.Fatalf("Generation() = %d, want 2", got)
+	}
+
+	close(mgr2CanExit)
+	if err := <-restartErrCh; err != nil {
+		t.Fatalf("RestartUpdates unexpected error: %v", err)
+	}
+	if err := <-startErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("initial StartUpdates error = %v, want context.Canceled", err)
+	}
+
+	// 14. Failed restart must not publish a partially initialized manager or bump generation.
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); err == nil {
+		t.Fatal("expected failed RestartUpdates to return error")
+	}
+	if got := r.Generation(); got != 2 {
+		t.Fatalf("Generation() after failed restart = %d, want 2", got)
+	}
+	if got := r.UpdatesManager(); got != nil {
+		t.Fatalf("UpdatesManager() after failed restart = %p, want nil", got)
+	}
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() after failed restart = %q, want %q", got, StateStopped)
+	}
+}
+
+func TestRunnerLifecycleConcurrentRaceSafety(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, us := newTestRunnerForLifecycle(t, nil)
+	if err := us.SetState(ctx, 99, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		<-runCtx.Done()
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			_ = r.State()
+			_ = r.IsReady()
+			_ = r.Generation()
+			_ = r.UpdatesManager()
+			r.SetDispatcherAccepting(i%2 == 0)
+			_ = r.dispatchIncoming(ctx, &tg.UpdateShortMessage{ID: i + 1, Message: "race", Pts: 2, PtsCount: 1, Date: 101})
+		}
+	}()
+
+	for i := 0; i < 5; i++ {
+		runCtx, runCancel := context.WithCancel(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.StartUpdates(runCtx, api, 99, false, nil)
+		}()
+		for r.State() == StateStopped {
+			select {
+			case <-errCh:
+				goto nextIter
+			default:
+			}
+		}
+		_ = r.StopUpdates(ctx)
+		<-errCh
+	nextIter:
+		runCancel()
+	}
+	<-done
+}
