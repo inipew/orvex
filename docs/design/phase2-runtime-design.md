@@ -1,4 +1,4 @@
-# ORVEX Phase 2 — Runtime Design Specification (`P2-DESIGN-REV-1`)
+# ORVEX Phase 2 — Runtime Design Specification (`P2-DESIGN-REV-2`)
 
 - **Status:** PROPOSED FOR INDEPENDENT REVIEW (Design Gate)
 - **Phase:** 2 — Runtime Core, Update Dispatcher, Bootstrap, Command & Plugin Substrate
@@ -65,15 +65,15 @@ In Phase 1 (`internal/tgadapter/runner.go`), `NewRunner` binds a local `updMgr` 
 ### 3.2 Authoritative Ownership & State Machine
 `tgadapter.Runner` is the **single owner** of `updates.Manager` creation, active pointer publication, replacement, and lifecycle transitions.
 
-- **Runner Lifecycle States:**
-  - `stopped` — no active `updates.Manager.Run` execution; safe to start or replace manager.
-  - `starting` — transitioning from `stopped` to `running`; `Manager.Run` has been entered and is executing pre-loop setup (`loadState`, `OnStart`).
-  - `running` — `OnStart` has succeeded and `state.Run` is active.
-  - `stopping` — shutdown/cancellation has been requested for the active generation; waiting for `Manager.Run` to return before returning to `stopped`.
+- **Runner Lifecycle States (Observable ORVEX States Only):**
+  - `stopped` — no active `Manager.Run()` execution; safe to start or replace manager.
+  - `starting` — `Manager.Run()` has been entered and is executing pre-`OnStart` setup (`loadState`, `newState`).
+  - `initialized` — `opt.OnStart(ctx)` has been invoked (`ManagerInitialized = true`) and `Manager.Run()` has not exited. Note: `OnStart` fires *before* `gotd` sets `m.started = true` and starts `state.Run(ctx)`, so `initialized` does **not** claim that the internal `state.Run` goroutine has already entered its `select` loop; ORVEX does not invent or claim unobservable `gotd` internal states.
+  - `stopping` — shutdown/cancellation has been requested for the active generation; waiting for `Manager.Run()` to return before transitioning back to `stopped`.
 
 - **Generation & Instance Ownership:**
   - `Runner` maintains an atomic or mutex-protected `activeGen uint64` and `activeMgr *updates.Manager` alongside lifecycle `state`.
-  - `telegram.Options.UpdateHandler` delegates via a race-safe `Runner.dispatchIncoming(ctx, u)` method that loads the current active `*updates.Manager` snapshot (or drops with an explicit lifecycle-inactive path when `state != running && state != starting`, preserving `BeforeRunDrop` semantics).
+  - `telegram.Options.UpdateHandler` delegates via a race-safe `Runner.dispatchIncoming(ctx, u)` method that loads the current active `*updates.Manager` snapshot (or drops with an explicit lifecycle-inactive path when `state != initialized && state != starting`, preserving `BeforeRunDrop` semantics).
 
 - **Locking Rule (No Lock Held Across `Manager.Run`):**
   - The lifecycle mutex (`mu sync.Mutex`) protects **only** state transitions, generation increments, and pointer swaps.
@@ -197,9 +197,13 @@ type PeerKey struct {
 `Dispatcher.Handle(ctx context.Context, u tg.UpdatesClass) error` receives the outer `tg.UpdatesClass` delivered by `gotd`:
 - `tg.UpdatesCombined` / `tg.Updates`: contains `Updates []tg.UpdateClass`, plus `Users []tg.UserClass` and `Chats []tg.ChatClass`, `Date`, `Seq`, `SeqStart`.
 - `tg.UpdateShort` / `tg.UpdateShortMessage` / `tg.UpdateShortChatMessage` / `tg.UpdateShortSentMessage`: single update envelope.
-- `tg.UpdatesTooLong`: treated per `gotd` / Class B or lifecycle signal.
+- `tg.UpdatesTooLong`: **Control / Recovery Signal (Never Class B).** In pinned `gotd/td` (`telegram/updates/state.go`), `internalState.handleUpdates` intercepts `*tg.UpdatesTooLong` and invokes `s.getDifference(ctx, "updates-too-long")` internally without forwarding it to `Config.Handler`. Defensively, if `*tg.UpdatesTooLong` ever reaches `Dispatcher.Handle` (e.g., direct test or unexpected upstream call), `Dispatcher` **must not** classify it as Class B or route it to a sheddable lane; it routes to an explicit control/diagnostic path (logs a warning, increments `metric_unexpected_updates_too_long_total`, and returns without silent Class B shedding).
 
 When unpacking `tg.Updates` or `tg.UpdatesCombined`, the `Dispatcher` **preserves** an immutable `EntityContext` (`Users`, `Chats`, outer `Date`/`Seq`) attached to each extracted work item so downstream handlers and `CommandContext` retain sender/chat resolution without extra RPCs.
+
+### 6.2.1 Ordering Across Concurrent `Handle()` Calls (`P2-D6`)
+- **`gotd` Upstream Ordering Guarantees:** In `gotd/td` (`0cf3869d`), `internalState.Run` processes `externalQueue` and `internalQueue` in a single goroutine (so common `pts`/`qts`/`seq` updates arrive sequentially), while each `channelState` runs in its own goroutine concurrently with `internalState` and with other channels (sequential within a single channel's `pts`, concurrent across channels).
+- **ORVEX Sharding Guarantee & Boundary:** ORVEX does **not** build a second global sequencing engine. Within each shard, `classALane` preserves FIFO ordering **in the order items are admitted** under the shard mutex. When two concurrent `Dispatcher.Handle()` calls (e.g., two different channel workers or a channel worker and `internalState`) target the same `PeerKey`, their relative order is determined by producer scheduling / shard lock acquisition; handlers must not assume global cross-channel total ordering.
 
 ### 6.3 Classification Rules (Class A vs Class B)
 Each individual update item is classified into:
@@ -220,12 +224,17 @@ When a single `tg.Updates` or `tg.UpdatesCombined` envelope contains `N` inner u
 
 ## 7. Class A / Class B Admission, Backpressure, & Shedding (Revision C)
 
-### 7.1 Bounded Per-Shard Queue & Atomic Reservation
-Each shard `s` has total capacity `Q = cfg.ShardQueueCapacity`, with a **hard minimum invariant `Q >= 4`**.
-- `classBMax = floor(0.75 * Q)` (with `Q >= 4`, `classBMax >= 3` and Class A guaranteed headroom `Q - classBMax >= 1`).
-- Per-shard atomic reservation state (protected by shard mutex/cond or atomic counters paired with the ring/slice queue):
-  - `totalQueued`: current total items (`Class A + Class B`) in shard `s`, invariant `0 <= totalQueued <= Q`.
-  - `classBQueued`: current Class B items in shard `s`, invariant `0 <= classBQueued <= classBMax`.
+### 7.1 Bounded Dual-Lane Per-Shard Queue & Atomic Reservation (`P2-D2` — Option B)
+Each shard `s` has **one** worker goroutine, **one** lifecycle, and **one** total queue capacity `Q = cfg.ShardQueueCapacity`, with a **hard minimum invariant `Q >= 4`**.
+To prevent head-of-line blocking of Class A behind queued Class B items while preserving a single worker and single resource budget, each shard maintains **two bounded FIFO lanes**:
+- `classALane` — bounded by `totalQueued <= Q` (admits Class A items).
+- `classBLane` — bounded by `classBMax = floor(0.75 * Q)` (with `Q >= 4`, `classBMax >= 3` and Class A guaranteed headroom `Q - classBMax >= 1`).
+
+Per-shard atomic reservation state (protected by shard mutex/cond):
+- `totalQueued = classAQueued + classBQueued`, invariant `0 <= totalQueued <= Q`.
+- `classBQueued`, invariant `0 <= classBQueued <= classBMax`.
+
+**Strict Priority Dequeue:** The shard worker **always** dequeues from `classALane` first whenever `classALane` is non-empty, preserving per-`PeerKey` FIFO order within `classALane`, and only dequeues from `classBLane` when `classALane` is empty. Class A items therefore never wait behind queued Class B items. (Class B handlers must also remain brief and non-blocking so an in-flight Class B item does not stall the worker.)
 
 ### 7.2 Admission Rules
 - **Class B (Non-Blocking, Shed-Only):**
@@ -260,8 +269,15 @@ ORVEX explicitly distinguishes the following 6 events and never conflates them:
 5. **Dispatcher Ack Returned:** `Dispatcher.Handle` returns `nil` (or `err` if any Class A item failed/timed out/expired) to `gotd`'s `updates.Manager`.
 6. **`gotd` Checkpoint Persisted:** `gotd`'s `updates.Manager` persists `pts`/`qts`/`seq`/`date` to `updatestore.SQLiteStorage` **after** `UpdateHandler` returns `nil` (with `StopOnApplyError: true`, an error return prevents checkpoint advancement for that update).
 
-### 8.2 Delivery Guarantee
-- **At-least-once before checkpoint:** If the process crashes or `Dispatcher.Handle` returns an error before event (6), `gotd` does not advance the checkpoint and will replay from the last durable checkpoint on restart (via startup `getDifference`).
+### 8.2 Per-Apply-Path Delivery & Checkpoint Guarantees (`P2-D3`)
+ORVEX does **not** claim universal at-least-once delivery across all `gotd` paths. Based on pinned `gotd/td` (`0cf3869d`, `telegram/updates/config.go` and `state_channel.go`), `StopOnApplyError: true` provides **apply-path-scoped** checkpoint protection, **not** a global distributed transaction:
+
+1. **Common `pts` / `qts` / `seq` & Startup `getDifference`:** When `Dispatcher.Handle` returns an error on a common-sequence apply path (or startup `getDifference`), `StopOnApplyError: true` prevents advancing the common checkpoint (`SetPts`, `SetQts`, `SetSeq`, `SetState`) for that apply path.
+2. **Channel `pts` (Channel-Own Updates & `channelState.applyDifference`):** When `Dispatcher.Handle` returns an error on a channel's own updates or channel difference dispatch (`s.dispatch`), `StopOnApplyError: true` returns `&applyError{err}` before `SetChannelPts`, so that channel's `pts` is not advanced.
+3. **Channel-Difference Forwarding (`foreign` updates):** In `channelState.applyDifference`, updates belonging to other sequences (`foreign`) are forwarded asynchronously via `s.sendOut` to `internalState.internalQueue`, and `channelState` then persists `SetChannelPts` for the source channel. If `Dispatcher.Handle` subsequently fails when `internalState` processes those forwarded updates from `internalQueue`, the source channel's `pts` has **already** been persisted and is **not** rolled back.
+4. **Concurrent Channels:** Failure on one channel or common apply path does **not** roll back concurrent progress already persisted by other channel workers.
+5. **Mandatory Handler Idempotency:** Because replays can occur before checkpoint persistence and partial progress can occur across concurrent paths or channel-difference forwarding, **all Class A handlers must be idempotent**.
+
 - **Pre-Execution Expiration Guard:** When a shard worker dequeues a Class A item, it **must** check `ackCtx.Err() != nil` **before** starting the handler.
   - If `ackCtx` is already expired or cancelled while waiting in the queue:
     - The worker **must not** invoke the handler.
@@ -277,8 +293,8 @@ ORVEX explicitly distinguishes the following 6 events and never conflates them:
 ## 9. Worker Pool & Bounded Shutdown Semantics (Revision E)
 
 ### 9.1 Worker Lifecycle
-- `Dispatcher.Start()` spawns `NumShards` worker goroutines (one per shard, preserving per-shard FIFO).
-- Each worker selects/loops over its shard queue with a per-worker `workerCtx` derived from the dispatcher's lifecycle context.
+- `Dispatcher.Start()` spawns `NumShards` worker goroutines (one per shard, draining `classALane` with strict priority over `classBLane` and preserving per-`PeerKey` FIFO within `classALane`).
+- Each worker selects/loops over its shard's dual-lane queue with a per-worker `workerCtx` derived from the dispatcher's lifecycle context.
 
 ### 9.2 `Dispatcher.Close(ctx context.Context) error` Sequence
 1. Transition `DispatcherAccepting = false` and mark every shard `closing = true` atomically; reject all new `Handle()` calls with `ErrDispatcherClosed`.
@@ -296,28 +312,45 @@ ORVEX explicitly distinguishes the following 6 events and never conflates them:
 ## 10. Command Runtime (`CommandContext`, `Responder`, `Middleware`)
 
 ### 10.1 `CommandContext`
-- Immutable request-scoped struct/interface constructed per dispatched command:
+- Immutable request-scoped struct constructed per dispatched command:
   - `Ctx context.Context` (scoped to `ackCtx` / command timeout)
   - `SelfID int64`
   - `Peer PeerKey`
   - `SenderID int64`
   - `MessageID int`
-  - `Command string`, `Args []string`, `RawText string`
+  - `IsOutgoing bool` (whether message was sent by `SelfID`)
+  - `Command string`, `Prefix string`, `Args []string`, `Flags map[string]FlagValue`, `RawText string`
   - `Entities EntityContext` (`Users`, `Chats` from envelope)
   - `Responder Responder`
   - `Logger *observability.Logger` (with redacted structured fields)
+- **Command Prefix Matching:** Configurable non-empty `CommandPrefixes []string` (e.g., `.` default). Matches at index 0 of trimmed message text using longest-prefix match; command name is normalized lowercase. Non-matching messages are not dispatched as commands.
+- **Quoted Argument & Flag Parsing (Pure Go):**
+  - Shell-like tokenizer supporting single quotes `'...'`, double quotes `"..."` with `\"` / `\\` escapes, and explicit error (`ErrUnterminatedQuote`) on unclosed quotes.
+  - CLI-style flags (`--flag`, `--flag=value`, `-f`) validated against the command's declared `FlagSpec`:
+    - **Unknown flags:** Rejected with `ErrUnknownFlag` before handler invocation.
+    - **Duplicate flags:** Rejected with `ErrDuplicateFlag` unless explicitly marked repeatable in `FlagSpec`.
 
 ### 10.2 `Responder`
 - Narrow interface decoupling command/plugin handlers from raw `*tg.Client` construction:
-  - `Reply(ctx context.Context, text string, opts ...ReplyOption) error`
-  - `Edit(ctx context.Context, msgID int, text string, opts ...ReplyOption) error`
+  - `Reply(ctx context.Context, text string, opts ...ReplyOption) (int, error)`
+  - `Edit(ctx context.Context, msgID int, text string, opts ...ReplyOption) (int, error)`
+  - `EditOrReply(ctx context.Context, text string, opts ...ReplyOption) (int, error)` — if the triggering message is outgoing (`IsOutgoing == true`), attempts `Edit` on `MessageID`; if incoming (`IsOutgoing == false`) or if `Edit` fails with non-editable/missing-target errors (e.g., `MESSAGE_ID_INVALID`, `MESSAGE_AUTHOR_REQUIRED`), falls back to `Reply` (bounded by RPC timeout).
+  - `AutoDelete(ctx context.Context, msgID int, delay time.Duration) error` — schedules a bounded cooperative deletion after `delay` registered with `TaskTracker` (cancelled cleanly on runtime shutdown; never spawns untracked goroutines).
   - `React(ctx context.Context, msgID int, emoji string) error`
 - Enforces `FloodWaitMW` / bounded RPC timeouts via `Runner`'s `tg.Client` API.
 
 ### 10.3 `Middleware`
 - Deterministic onion-wrapping chain (`type Middleware func(next HandlerFunc) HandlerFunc`), composed once at startup (no per-update allocation of the chain).
-- Standard ordering: `RecoveryMW` -> `LoggingMW` -> `AdminCheckMW` (when command requires admin) -> `CommandHandler`.
-- Panics inside handlers are recovered in `RecoveryMW`, logged safely without leaking secrets, and converted to an error returned to the Class A completion path.
+- **Fixed Authorization & Gating Order:**
+  1. `RecoveryMW` — recovers panics, logs safely via redacted logger, returns error to Class A completion path.
+  2. `LoggingMW` — redacted structured command lifecycle logging.
+  3. `ChatOptOutMW` — checks `#noub` (case-insensitive substring in chat title) and disabled-chat store (`appstore`); if opted out/disabled, drops non-owner commands before scope/auth evaluation.
+  4. `ScopeMW` — enforces command's declared `AllowedScopes` (`private`, `group`, `channel`, `bot`).
+  5. `AuthMW` — enforces `owner` vs `sudo` (`addsudo` + `addscmd`):
+     - `SenderID == SelfID` (Owner) is unconditionally authorized.
+     - Sudo user (`SenderID` in `sudo_users`) is authorized **only if** the command is **not** owner-only **and** the command name is in `sudo_commands` (`addscmd` allowlist).
+     - All other users are rejected (unless command is explicitly marked public).
+  6. `AdminMW` — when command declares `OnlyAdmins` or specific required admin rights, verifies permissions via `AdminCache` + `singleflight`.
 
 ---
 
@@ -327,9 +360,11 @@ ORVEX explicitly distinguishes the following 6 events and never conflates them:
 - **Bounds & TTL:**
   - Fixed TTL: `10s` (`cfg.AdminCacheTTL`, default `10 * time.Second`).
   - Bounded capacity: `cfg.AdminCacheMaxEntries` (mandatory `> 0`; LRU or FIFO eviction when full).
-- **Concurrency:**
-  - Concurrent lookups for the same `(PeerKey, UserID)` are deduplicated via `singleflight` so at most one Telegram RPC is in flight per key.
-  - Thread-safe (`sync.Mutex` / sharded map); negative results (non-admin) may be cached with the same bounded TTL, while transient RPC errors are **not** cached.
+- **Concurrency & `singleflight` Cancellation Semantics:**
+  - Concurrent lookups for the same `(PeerKey, UserID)` are deduplicated via `singleflight`.
+  - The underlying Telegram RPC executes with a **detached bounded RPC context** (`context.WithTimeout(cacheRootCtx, rpcTimeout)`), **not** the first caller's request `ctx`. Thus, if caller 1 cancels early, caller 2 waiting on the same in-flight RPC is not aborted by caller 1's cancellation.
+  - Each waiting caller selects on `<-callerCtx.Done()` vs `<-sfResultChan`: a cancelled caller returns `callerCtx.Err()` immediately without waiting for the RPC.
+  - Thread-safe; negative results (non-admin) may be cached with the same bounded TTL, while transient RPC errors and context cancellations are **not** cached.
 - **Invalidation:** Explicit `Invalidate(peer PeerKey, userID int64)` and `InvalidatePeer(peer PeerKey)` methods.
 
 ---
@@ -340,25 +375,30 @@ ORVEX explicitly distinguishes the following 6 events and never conflates them:
 - **Bounds:**
   - `MaxConcurrentTasks > 0` (rejects new tasks with `ErrTooManyTasks` when at capacity).
   - Mandatory per-task `Name string`, `Peer PeerKey`, and `context.Context` derived from `TaskTracker` root context.
-- **Lifecycle:**
-  - `Go(name string, peer PeerKey, fn func(ctx context.Context) error) (TaskID, error)`
-  - `Cancel(id TaskID) bool`
-  - `Snapshot() []TaskInfo` (for diagnostics/status commands)
-  - `Close(ctx context.Context) error` cancels all active tasks and waits up to `ctx.Done()`, returning `ErrShutdownTimeout` with active task count if uncooperative tasks remain.
+- **Race-Free `Go()` vs `Close()` Serialization:**
+  - A single `mu sync.Mutex` guards `closing bool`, `active map[TaskID]*taskEntry`, capacity checks, **and** `wg.Add(1)`:
+    - `Go(...)` acquires `mu`; if `closing == true`, returns `ErrTaskTrackerClosed` immediately without touching `wg`; if `len(active) >= MaxConcurrentTasks`, returns `ErrTooManyTasks`; otherwise inserts the task entry, calls `wg.Add(1)` **while still holding `mu`**, releases `mu`, and spawns the goroutine.
+    - `Close(ctx)` acquires `mu`, sets `closing = true`, cancels all active task contexts, releases `mu`, and then waits on `wg.Wait()` bounded by `ctx.Done()`. Because `wg.Add(1)` only occurs under `mu` when `!closing`, `Go()` can never race past `Close()` or violate `sync.WaitGroup` reuse rules.
+  - `Cancel(id TaskID) bool` and `Snapshot() []TaskInfo` provide runtime cancellation and diagnostics.
+  - If `ctx.Done()` expires before all tasks exit, `Close(ctx)` returns `ErrShutdownTimeout` reporting the active task count.
 
 ---
 
 ## 13. `plugins.Registry` + `appstore` Contract
 
-- **Single Source of Truth:**
-  - `appstore` (backed by SQLite `pools.Writer` / `pools.Reader` via `migrations.Phase2()` schema) is the **durable source of truth** for plugin enable/disable state and plugin configuration/state.
-  - `plugins.Registry` is the **in-memory runtime index** of registered plugins, their command bindings, and their active enabled/disabled state.
-- **Atomic Mutation Ordering (Persist-First):**
-  - Any state transition (e.g., `EnablePlugin`, `DisablePlugin`, `SetPluginConfig`) **must**:
-    1. Validate plugin existence and transition invariants.
-    2. Persist the change to `appstore` inside a `pools.Writer` transaction **first**.
-    3. Only if SQLite commit succeeds, atomically update `plugins.Registry`'s in-memory state under `Registry` lock.
-    4. If `appstore` write fails, `plugins.Registry` remains unchanged (no split-brain or dual source of truth).
+- **Compile-Time Registration & Duplicate Rejection:**
+  - Builtin plugins register via explicit Go constructors during startup wiring (no `init()` side-effect registration, no runtime dynamic code loading).
+  - `Registry.Register(plugin)` validates all declared primary command names and aliases, rejecting any duplicate command/alias with `ErrDuplicateCommand` at startup.
+- **Single Source of Truth & Serialized Persist-Plus-Publish:**
+  - `appstore` (backed by SQLite `pools.Writer` / `pools.Reader` via `migrations.Phase2()` schema) is the **durable source of truth** for plugin enable/disable state, sudo users/commands, disabled chats, and plugin configuration.
+  - `plugins.Registry` is the **in-memory runtime index** of registered plugins, command bindings, and active enabled/disabled state.
+  - **Concurrent Enable/Disable Serialization:** All state-mutating operations (`EnablePlugin`, `DisablePlugin`, `SetPluginConfig`) are serialized by a single `Registry.mutationMu sync.Mutex` (paired with a monotonic `revision uint64`) spanning **both** the `appstore` SQLite transaction and the in-memory `Registry` update:
+    1. Acquire `mutationMu`.
+    2. Validate plugin existence and transition invariants.
+    3. Commit the change to `appstore` inside a `pools.Writer` transaction.
+    4. Only if SQLite commit succeeds, update `plugins.Registry` in-memory state and increment `revision`.
+    5. Release `mutationMu`.
+    - Because `mutationMu` spans persist + publish, concurrent `Enable`/`Disable` calls cannot interleave commit and publish out of order to produce DB/Registry divergence. If `appstore` commit fails, `Registry` remains unchanged.
 - **Startup Hydration:**
   - On startup (after migrations and before `DispatcherAccepting = true`), `plugins.Registry` hydrates enabled/disabled flags from `appstore` in one read pass.
 
@@ -396,9 +436,19 @@ All Phase 2 tests must pass under `go test -race ./...` using deterministic sync
 ### 14.4 Shutdown & Runtime Component Tests (Revision E & Section 12)
 20. Cooperative shutdown: `Close(ctx)` rejects new enqueues, discards queued Class B, fails queued Class A, joins all workers, and returns `nil`.
 21. Uncooperative handler shutdown: blocked handler ignoring `ctx` causes `Close(ctx)` to return `ErrShutdownTimeout` with unfinished worker count at `ctx` deadline.
-22. `AdminCache`: TTL expiration (`10s`), bounded eviction, `singleflight` deduplication under concurrent callers, and no caching of transient RPC errors.
-23. `TaskTracker`: `MaxConcurrentTasks` enforcement, cooperative cancellation, and bounded `Close(ctx)` timeout reporting.
-24. `plugins.Registry` + `appstore`: persist-first ordering (simulated `appstore` failure leaves `Registry` unmodified) and startup hydration.
+22. `AdminCache`: TTL expiration (`10s`), bounded eviction, `singleflight` deduplication under concurrent callers, detached RPC context (caller 1 cancel does not abort caller 2), and no caching of transient RPC errors.
+23. `TaskTracker`: `MaxConcurrentTasks` enforcement, cooperative cancellation, bounded `Close(ctx)` timeout reporting, and concurrent `Go()` vs `Close()` race (no task added after closing).
+24. `plugins.Registry` + `appstore`: persist-first ordering (simulated `appstore` failure leaves `Registry` unmodified), duplicate command rejection at registration, concurrent `EnablePlugin`/`DisablePlugin` serialization (DB and Registry never diverge), and startup hydration.
+
+### 14.5 Additional Required Design-Gate Verification Tests (`P2-D1`–`P2-D6`)
+25. `Runner` observable lifecycle states: `Runner` does not claim `initialized` before `OnStart`, and transitions cleanly `stopped -> starting -> initialized -> stopping -> stopped`.
+26. Class A priority over Class B (anti-head-of-line blocking): shard filled up to `classBMax` with queued Class B items still dequeues and acks newly admitted Class A ahead of queued Class B within `ClassAAckDeadline`.
+27. Per-apply-path `StopOnApplyError` boundary: error on common sequence halts common checkpoint, while error on `foreign` updates forwarded from `channelState.applyDifference` does **not** roll back source `channel_pts` (verifies documented `gotd` boundary).
+28. `tg.UpdatesTooLong` defensive handling: direct delivery to `Dispatcher.Handle` never enters Class B shedding lane and triggers explicit control/diagnostic path.
+29. Concurrent `Dispatcher.Handle()` calls targeting the same `PeerKey`: deterministic shard mutex FIFO in admission order under `-race` with documented cross-channel concurrency boundary.
+30. `CommandContext` parser: multi-prefix longest match, quoted args, `--flag=value`, unknown flag rejection (`ErrUnknownFlag`), and duplicate flag rejection (`ErrDuplicateFlag`).
+31. `Responder`: `EditOrReply` outgoing-edit vs incoming-reply/fallback behavior, and `AutoDelete` bounded cooperative cancellation on shutdown.
+32. `Middleware` authorization pipeline: `#noub` chat opt-out, scope gating (`private`/`group`/`channel`/`bot`), `owner` vs `sudo` (`addsudo` + `addscmd` allowlist), and `OnlyAdmins` ordering.
 
 ---
 
@@ -407,6 +457,6 @@ All Phase 2 tests must pass under `go test -race ./...` using deterministic sync
 Phase 2 is eligible for acceptance only when all of the following are verified on `main`:
 1. All Phase 2 packages compile cleanly (`go build ./...`) and pass `go vet ./...`, `gofmt`, and `go test -race ./...` with zero skipped assertions on core invariants.
 2. `migrations.Phase2()` cleanly migrates from `migrations.Phase1()` without altering Phase 1 tables destructively.
-3. All 24 test scenarios in Section 14 are implemented and passing deterministically without fixed sleeps.
+3. All 32 test scenarios in Section 14 are implemented and passing deterministically without fixed sleeps.
 4. No secret material leaks in logs or errors (`internal/observability` redaction preserved).
 5. `research.md` and approved R0–R6 (`D01`–`D15`) invariants remain intact.
