@@ -49,12 +49,8 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		// Capture monotonic dispatch timestamp at the start of update processing.
 		dispatchedAt := time.Now()
 
-		upd, ok := w.Update.(*tg.UpdateNewMessage)
-		if !ok || upd == nil {
-			return nil
-		}
-		msg, ok := upd.Message.(*tg.Message)
-		if !ok || msg == nil {
+		msg := extractNewMessage(w.Update)
+		if msg == nil {
 			return nil
 		}
 
@@ -164,6 +160,29 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 		return nil
 	}, nil
+}
+
+func extractNewMessage(u tg.UpdateClass) *tg.Message {
+	var raw tg.MessageClass
+	switch v := u.(type) {
+	case *tg.UpdateNewMessage:
+		if v == nil {
+			return nil
+		}
+		raw = v.Message
+	case *tg.UpdateNewChannelMessage:
+		if v == nil {
+			return nil
+		}
+		raw = v.Message
+	default:
+		return nil
+	}
+	msg, ok := raw.(*tg.Message)
+	if !ok || msg == nil {
+		return nil
+	}
+	return msg
 }
 
 func isExpectedCommandError(err error) bool {

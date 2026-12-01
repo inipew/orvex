@@ -786,3 +786,98 @@ type failingMarkSentStore struct {
 func (f *failingMarkSentStore) MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error {
 	return f.err
 }
+
+func TestOrchestratorSupergroupChannelMessageAndAFK(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const channelID int64 = 9001
+
+	mock := tgmock.NewRequire(t)
+	// Expect edits for .ping and .afk in supergroup, plus reply for stranger mention while AFK.
+	var calls int
+	mock.ExpectFunc(func(b bin.Encoder) {
+		calls++
+	}).ThenResult(&tg.Updates{})
+	mock.ExpectFunc(func(b bin.Encoder) {
+		calls++
+	}).ThenResult(&tg.Updates{})
+	mock.ExpectFunc(func(b bin.Encoder) {
+		calls++
+	}).ThenResult(&tg.Updates{})
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      tg.NewClient(mock),
+		AFK:      env.afk,
+		PMPermit: env.pmpermit,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	channelPeer := runtime.PeerKey{Kind: runtime.PeerChannel, ID: channelID}
+	entities := runtime.EntityContext{
+		Chats: []tg.ChatClass{
+			&tg.Channel{ID: channelID, AccessHash: 555, Megagroup: true, Title: "Test Supergroup"},
+		},
+	}
+
+	// 1. Owner command in supergroup (UpdateNewChannelMessage) must execute.
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     channelPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewChannelMessage{
+			Message: &tg.Message{
+				ID:      10,
+				Out:     true,
+				PeerID:  &tg.PeerChannel{ChannelID: channelID},
+				FromID:  &tg.PeerUser{UserID: ownerID},
+				Message: ".notes add sg hello",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("supergroup .notes: %v", err)
+	}
+
+	// 2. Enable AFK via .afk in supergroup and receive a mention -> must trigger AFK reply.
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     channelPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewChannelMessage{
+			Message: &tg.Message{
+				ID:      11,
+				Out:     true,
+				PeerID:  &tg.PeerChannel{ChannelID: channelID},
+				FromID:  &tg.PeerUser{UserID: ownerID},
+				Message: ".afk away in supergroup",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("supergroup .afk: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     channelPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewChannelMessage{
+			Message: &tg.Message{
+				ID:        12,
+				PeerID:    &tg.PeerChannel{ChannelID: channelID},
+				FromID:    &tg.PeerUser{UserID: 777},
+				Mentioned: true,
+				Message:   "hello owner",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("supergroup AFK mention: %v", err)
+	}
+
+	if calls != 3 {
+		t.Fatalf("RPC calls = %d, want 3", calls)
+	}
+}
