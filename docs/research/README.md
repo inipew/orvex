@@ -21,8 +21,8 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 | **R0** | Research Baseline and Repository Inventory | **Approved** | [00-research-baseline.md](00-research-baseline.md) |
 | **R1** | Telegram MTProto Fundamentals | **Approved** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
 | **R2** | Python Client API Research | **Approved** | [02-python-client-api-comparison.md](02-python-client-api-comparison.md) |
-| **R3** | Userbot Feature and UX Research | **Complete (Pending Review)** | [03-ultroid-feature-ux-study.md](03-ultroid-feature-ux-study.md), [04-userge-feature-architecture-study.md](04-userge-feature-architecture-study.md), [05-feature-inventory.md](05-feature-inventory.md) |
-| **R4** | Go MTProto Foundation Research | Not Started | `05-gotd-technical-assessment.md` *(planned)* |
+| **R3** | Userbot Feature and UX Research | **Approved** | [03-ultroid-feature-ux-study.md](03-ultroid-feature-ux-study.md), [04-userge-feature-architecture-study.md](04-userge-feature-architecture-study.md), [05-feature-inventory.md](05-feature-inventory.md) |
+| **R4** | Go MTProto Foundation Research | **Complete (Pending Review)** | [06-gotd-technical-assessment.md](06-gotd-technical-assessment.md) |
 | **R5** | Cross-Reference Architecture Analysis | Not Started | `06-cross-reference-analysis.md` *(planned)* |
 | **R6** | Go Userbot Architecture Proposal | Not Started | `07-architecture-proposal.md` .. `13-development-roadmap.md` *(planned)* |
 
@@ -46,10 +46,10 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 | D01 | Research Baseline | R0 | **Approved** | [00-research-baseline.md](00-research-baseline.md) |
 | D02 | MTProto Fundamentals | R1 | **Approved** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
 | D03 | Pyrogram/Kurigram Comparison | R2 | **Approved** | [02-python-client-api-comparison.md](02-python-client-api-comparison.md) |
-| D04 | Ultroid Feature Study | R3 | **Complete (Pending Review)** | [03-ultroid-feature-ux-study.md](03-ultroid-feature-ux-study.md) |
-| D05 | Userge Feature Study | R3 | **Complete (Pending Review)** | [04-userge-feature-architecture-study.md](04-userge-feature-architecture-study.md) |
-| D06 | gotd Technical Assessment | R4 | Not Started | — |
-| D07 | Feature Inventory | R3 | **Complete (Pending Review)** | [05-feature-inventory.md](05-feature-inventory.md) |
+| D04 | Ultroid Feature Study | R3 | **Approved** | [03-ultroid-feature-ux-study.md](03-ultroid-feature-ux-study.md) |
+| D05 | Userge Feature Study | R3 | **Approved** | [04-userge-feature-architecture-study.md](04-userge-feature-architecture-study.md) |
+| D06 | gotd Technical Assessment | R4 | **Complete (Pending Review)** | [06-gotd-technical-assessment.md](06-gotd-technical-assessment.md) |
+| D07 | Feature Inventory | R3 | **Approved** | [05-feature-inventory.md](05-feature-inventory.md) |
 | D08 | Cross-Reference Analysis | R5 | Not Started | — |
 | D09 | Architecture Proposal | R6 | Not Started | — |
 | D10 | Component Responsibility Matrix | R6 | Not Started | — |
