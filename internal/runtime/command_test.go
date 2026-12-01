@@ -377,3 +377,227 @@ func TestMiddlewareAuthorizationPipeline(t *testing.T) {
 		t.Fatalf("panic recovery err = %v, want ErrHandlerPanic", err)
 	}
 }
+
+func TestAdminCacheInvalidationGenerationIsolation(t *testing.T) {
+	ctx := context.Background()
+	peer := PeerKey{Kind: PeerChannel, ID: 777}
+
+	rpc1Entered := make(chan struct{})
+	rpc1Release := make(chan struct{})
+	rpc2Entered := make(chan struct{})
+	rpc2Release := make(chan struct{})
+	var callNum atomic.Int32
+
+	cache, err := NewAdminCache(AdminCacheConfig{
+		TTL:         10 * time.Second,
+		MaxEntries:  4,
+		MaxInflight: 8,
+		RPCTimeout:  2 * time.Second,
+		RootCtx:     ctx,
+		Check: func(_ context.Context, _ PeerKey, userID int64) (bool, error) {
+			n := callNum.Add(1)
+			if userID == 10 && n == 1 {
+				close(rpc1Entered)
+				<-rpc1Release
+				return true, nil // Stale generation 1 result: true
+			}
+			if userID == 10 && n == 2 {
+				close(rpc2Entered)
+				<-rpc2Release
+				return false, nil // Fresh generation 2 result: false
+			}
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAdminCache: %v", err)
+	}
+
+	// 1. Start generation-1 lookup and hold it in flight.
+	res1Ch := make(chan bool, 1)
+	err1Ch := make(chan error, 1)
+	go func() {
+		v, e := cache.IsAdmin(ctx, peer, 10)
+		res1Ch <- v
+		err1Ch <- e
+	}()
+	<-rpc1Entered
+
+	// 2. Invalidate while RPC 1 is in flight -> detaches stale flight.
+	cache.Invalidate(peer, 10)
+
+	// 3. Start generation-2 lookup BEFORE RPC 1 finishes -> must start RPC 2, NOT join RPC 1!
+	res2Ch := make(chan bool, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		v, e := cache.IsAdmin(ctx, peer, 10)
+		res2Ch <- v
+		err2Ch <- e
+	}()
+	select {
+	case <-rpc2Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("new lookup after Invalidate must start a new RPC instead of joining stale flight")
+	}
+
+	// 4. Complete RPC 1 (stale=true) FIRST, verify it does not overwrite cache or affect caller 2.
+	close(rpc1Release)
+	if err := <-err1Ch; err != nil {
+		t.Fatalf("caller 1 err = %v, want nil", err)
+	}
+	if !<-res1Ch {
+		t.Fatal("caller 1 (pre-invalidate) should receive generation-1 result true")
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("stale RPC 1 must not populate cache, len=%d", cache.Len())
+	}
+
+	// 5. Complete RPC 2 (fresh=false); caller 2 receives false and cache stores false.
+	close(rpc2Release)
+	if err := <-err2Ch; err != nil {
+		t.Fatalf("caller 2 err = %v, want nil", err)
+	}
+	if <-res2Ch {
+		t.Fatal("caller 2 (post-invalidate) must receive generation-2 result false, not stale true")
+	}
+	// Subsequent hit returns cached false without a 3rd RPC.
+	got, err := cache.IsAdmin(ctx, peer, 10)
+	if err != nil || got || callNum.Load() != 2 {
+		t.Fatalf("cached lookup = (%v, %v) calls=%d, want (false, nil) calls=2", got, err, callNum.Load())
+	}
+
+	// 6. Verify InvalidatePeer detaches in-flight lookups for all users of that peer.
+	p1Entered := make(chan struct{})
+	p1Release := make(chan struct{})
+	p2Entered := make(chan struct{})
+	p2Release := make(chan struct{})
+	var peerCalls atomic.Int32
+	peerCache, _ := NewAdminCache(AdminCacheConfig{
+		TTL:         10 * time.Second,
+		MaxEntries:  4,
+		MaxInflight: 8,
+		Check: func(_ context.Context, _ PeerKey, userID int64) (bool, error) {
+			if peerCalls.Add(1) == 1 {
+				close(p1Entered)
+				<-p1Release
+				return true, nil
+			}
+			close(p2Entered)
+			<-p2Release
+			return false, nil
+		},
+	})
+
+	g1 := make(chan bool, 1)
+	go func() {
+		v, _ := peerCache.IsAdmin(ctx, peer, 20)
+		g1 <- v
+	}()
+	<-p1Entered
+	peerCache.InvalidatePeer(peer)
+
+	g2 := make(chan bool, 1)
+	go func() {
+		v, _ := peerCache.IsAdmin(ctx, peer, 20)
+		g2 <- v
+	}()
+	select {
+	case <-p2Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lookup after InvalidatePeer must not join stale flight")
+	}
+	close(p1Release)
+	close(p2Release)
+	if !<-g1 || <-g2 {
+		t.Fatal("expected g1=true and g2=false across InvalidatePeer")
+	}
+}
+
+func TestAdminCacheBoundedInflightAndEviction(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. MaxInflight = 2: 2 unique flights allowed, 3rd unique key fails fast,
+	// while joining an existing flight does NOT consume an extra slot.
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	cache, err := NewAdminCache(AdminCacheConfig{
+		TTL:         10 * time.Second,
+		MaxEntries:  3,
+		MaxInflight: 2,
+		RPCTimeout:  2 * time.Second,
+		Check: func(_ context.Context, _ PeerKey, _ int64) (bool, error) {
+			calls.Add(1)
+			entered <- struct{}{}
+			<-release
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAdminCache: %v", err)
+	}
+
+	peer := PeerKey{Kind: PeerChat, ID: 55}
+	var wg sync.WaitGroup
+	for _, uid := range []int64{1, 2} {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			_, _ = cache.IsAdmin(ctx, peer, id)
+		}(uid)
+	}
+	<-entered
+	<-entered
+
+	if got := cache.ActiveInflight(); got != 2 {
+		t.Fatalf("ActiveInflight = %d, want 2", got)
+	}
+
+	// Joining existing key 1 must NOT fail with ErrAdminCacheInflightFull.
+	wg.Add(1)
+	joinErr := make(chan error, 1)
+	go func() {
+		defer wg.Done()
+		_, e := cache.IsAdmin(ctx, peer, 1)
+		joinErr <- e
+	}()
+
+	// Unique key 3 when MaxInflight=2 is full must fail fast with ErrAdminCacheInflightFull.
+	if _, err := cache.IsAdmin(ctx, peer, 3); !errors.Is(err, ErrAdminCacheInflightFull) {
+		t.Fatalf("3rd unique key err = %v, want ErrAdminCacheInflightFull", err)
+	}
+
+	close(release)
+	wg.Wait()
+	if err := <-joinErr; err != nil {
+		t.Fatalf("joining existing flight failed: %v", err)
+	}
+
+	// 2. Repeated invalidate/reinsert on same and multiple keys must keep
+	// EvictionQueueLen() == Len() <= MaxEntries (zero stale key accumulation).
+	stressCache, err := NewAdminCache(AdminCacheConfig{
+		TTL:         10 * time.Second,
+		MaxEntries:  3,
+		MaxInflight: 4,
+		Check: func(_ context.Context, _ PeerKey, _ int64) (bool, error) {
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAdminCache stress: %v", err)
+	}
+	for i := 0; i < 200; i++ {
+		uid := int64(i % 5)
+		if _, err := stressCache.IsAdmin(ctx, peer, uid); err != nil {
+			t.Fatalf("stress IsAdmin(%d): %v", uid, err)
+		}
+		if i%2 == 0 {
+			stressCache.Invalidate(peer, uid)
+		}
+		if stressCache.Len() > 3 || stressCache.EvictionQueueLen() != stressCache.Len() {
+			t.Fatalf("eviction invariant violated at iter %d: Len=%d EvictionQueueLen=%d",
+				i, stressCache.Len(), stressCache.EvictionQueueLen())
+		}
+	}
+}

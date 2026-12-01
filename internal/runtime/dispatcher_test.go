@@ -498,3 +498,166 @@ func TestDispatcherConcurrentSamePeerRace(t *testing.T) {
 		t.Fatalf("count = %d, want 16", count.Load())
 	}
 }
+
+func TestDispatcherConcurrentCloseAndTimeoutRetry(t *testing.T) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  5 * time.Second,
+		ClassAHandler: func(_ context.Context, _ WorkItem) error {
+			close(entered)
+			<-unblock
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	handleDone := make(chan error, 1)
+	go func() {
+		handleDone <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "hold"})
+	}()
+	<-entered
+
+	// 1. First Close times out while worker is still blocked.
+	t1Ctx, t1Cancel := context.WithCancel(ctx)
+	t1Cancel()
+	if err := d.Close(t1Ctx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("first Close timeout = %v, want ErrShutdownTimeout", err)
+	}
+
+	// 2. Concurrent Close calls AFTER first Close returned ErrShutdownTimeout must
+	// STILL wait for the blocked worker (never return nil early!).
+	c2Err := make(chan error, 1)
+	c3Err := make(chan error, 1)
+	go func() { c2Err <- d.Close(ctx) }()
+	go func() { c3Err <- d.Close(ctx) }()
+
+	select {
+	case err := <-c2Err:
+		t.Fatalf("concurrent Close #2 returned early while worker still active: %v", err)
+	default:
+	}
+
+	// 3. Unblock worker; all waiting Close callers return nil.
+	close(unblock)
+	for idx, ch := range []chan error{c2Err, c3Err} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("Close #%d = %v, want nil", idx+2, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for Close #%d", idx+2)
+		}
+	}
+	<-handleDone
+}
+
+func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
+	// 1. Forced interleaving via revision ordering: delayed Start(true) publication
+	// arriving AFTER Close(false) must be suppressed.
+	var mu sync.Mutex
+	var readyHistory []bool
+	var currentReady bool
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+		OnReadyChange: func(accepting bool) {
+			mu.Lock()
+			readyHistory = append(readyHistory, accepting)
+			currentReady = accepting
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+
+	// Simulate Start(rev=1) delayed until after Close(rev=2) publishes false.
+	d.publishReadiness(2, false)
+	d.publishReadiness(1, true)
+
+	mu.Lock()
+	if currentReady || len(readyHistory) != 1 || readyHistory[0] != false {
+		t.Fatalf("expected only [false] published, got history=%v current=%v", readyHistory, currentReady)
+	}
+	mu.Unlock()
+
+	// 2. Forced interleaving with blocked OnReadyChange(true) inside Start():
+	// Close() called concurrently must publish false AFTER Start() unblocks,
+	// leaving external readiness == false and IsAccepting() == false.
+	startCallbackEntered := make(chan struct{})
+	releaseStartCallback := make(chan struct{})
+	var extReady atomic.Bool
+
+	d2, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+		OnReadyChange: func(accepting bool) {
+			if accepting {
+				close(startCallbackEntered)
+				<-releaseStartCallback
+			}
+			extReady.Store(accepting)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher d2: %v", err)
+	}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- d2.Start() }()
+	<-startCallbackEntered
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- d2.Close(context.Background()) }()
+
+	// Release Start's OnReadyChange(true); Close's OnReadyChange(false) must win last.
+	close(releaseStartCallback)
+	if err := <-startDone; err != nil {
+		t.Fatalf("d2.Start = %v, want nil", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("d2.Close = %v, want nil", err)
+	}
+	if d2.IsAccepting() {
+		t.Fatal("d2.IsAccepting() must be false after Close")
+	}
+	if extReady.Load() {
+		t.Fatal("external readiness must be false after concurrent Start/Close")
+	}
+
+	// 3. Concurrent Start/Close stress across 50 iterations.
+	for i := 0; i < 50; i++ {
+		var rState atomic.Bool
+		ds, err := NewDispatcher(DispatcherConfig{
+			NumShards:          1,
+			ShardQueueCapacity: 4,
+			ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+			OnReadyChange:      func(a bool) { rState.Store(a) },
+		})
+		if err != nil {
+			t.Fatalf("NewDispatcher iter %d: %v", i, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = ds.Start() }()
+		go func() { defer wg.Done(); _ = ds.Close(context.Background()) }()
+		wg.Wait()
+		if ds.IsAccepting() || rState.Load() {
+			t.Fatalf("iter %d: expected accepting=false and extReady=false, got (%v, %v)", i, ds.IsAccepting(), rState.Load())
+		}
+	}
+}

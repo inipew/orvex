@@ -61,8 +61,17 @@ type Dispatcher struct {
 	started   bool
 	accepting bool
 	closed    bool
+	readyRev  uint64
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+	closeDone chan struct{}
+	closeOnce sync.Once
+
+	// readyMu serializes external OnReadyChange callbacks outside d.mu,
+	// using monotonic readyRev/publishedRev so a delayed Start(true) callback
+	// can never overwrite a winning Close(false) publication.
+	readyMu      sync.Mutex
+	publishedRev uint64
 }
 
 // NewDispatcher validates cfg and constructs a bounded sharded Dispatcher.
@@ -89,9 +98,23 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 	}
 
 	return &Dispatcher{
-		cfg:    cfg,
-		shards: shards,
+		cfg:       cfg,
+		shards:    shards,
+		closeDone: make(chan struct{}),
 	}, nil
+}
+
+func (d *Dispatcher) publishReadiness(rev uint64, accepting bool) {
+	if d.cfg.OnReadyChange == nil {
+		return
+	}
+	d.readyMu.Lock()
+	defer d.readyMu.Unlock()
+	if rev <= d.publishedRev {
+		return
+	}
+	d.publishedRev = rev
+	d.cfg.OnReadyChange(accepting)
 }
 
 // Start spawns the fixed NumShards worker goroutines and sets DispatcherAccepting = true.
@@ -113,16 +136,15 @@ func (d *Dispatcher) Start() error {
 	d.cancel = cancel
 	d.started = true
 	d.accepting = true
+	d.readyRev++
+	startRev := d.readyRev
 	for _, s := range d.shards {
 		d.wg.Add(1)
 		go s.runWorker(workerCtx, &d.wg, d.cfg.ClassAHandler, &d.metrics, d.processClassBLocal)
 	}
-	onReady := d.cfg.OnReadyChange
 	d.mu.Unlock()
 
-	if onReady != nil {
-		onReady(true)
-	}
+	d.publishReadiness(startRev, true)
 	return nil
 }
 
@@ -258,7 +280,8 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 }
 
 // Close stops admission, cancels worker contexts, drains/fails queued items,
-// and joins all shard workers bounded by ctx.
+// and joins all shard workers bounded by ctx. Concurrent or retried Close calls
+// wait on the same completion signal and only return nil once all workers exit.
 func (d *Dispatcher) Close(ctx context.Context) error {
 	if d == nil {
 		return nil
@@ -268,38 +291,41 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return nil
+	firstClose := !d.closed
+	var cancel context.CancelFunc
+	var started bool
+	var closeRev uint64
+	if firstClose {
+		d.closed = true
+		d.accepting = false
+		d.readyRev++
+		closeRev = d.readyRev
+		cancel = d.cancel
+		started = d.started
 	}
-	d.closed = true
-	d.accepting = false
-	cancel := d.cancel
-	started := d.started
-	onReady := d.cfg.OnReadyChange
+	closeDone := d.closeDone
 	d.mu.Unlock()
 
-	if onReady != nil {
-		onReady(false)
+	if firstClose {
+		d.publishReadiness(closeRev, false)
+		if cancel != nil {
+			cancel()
+		}
+		for _, s := range d.shards {
+			s.close()
+		}
+		if !started {
+			d.closeOnce.Do(func() { close(closeDone) })
+		} else {
+			go func() {
+				d.wg.Wait()
+				d.closeOnce.Do(func() { close(closeDone) })
+			}()
+		}
 	}
-	if cancel != nil {
-		cancel()
-	}
-	for _, s := range d.shards {
-		s.close()
-	}
-	if !started {
-		return nil
-	}
-
-	joined := make(chan struct{})
-	go func() {
-		d.wg.Wait()
-		close(joined)
-	}()
 
 	select {
-	case <-joined:
+	case <-closeDone:
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())

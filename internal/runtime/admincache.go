@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"sync"
@@ -8,21 +9,27 @@ import (
 )
 
 const (
-	defaultAdminCacheTTL        = 10 * time.Second
-	defaultAdminCacheRPCTimeout = 10 * time.Second
+	defaultAdminCacheTTL         = 10 * time.Second
+	defaultAdminCacheRPCTimeout  = 10 * time.Second
+	defaultAdminCacheMaxInflight = 64
 )
+
+// ErrAdminCacheInflightFull is returned fail-fast when the number of active
+// unique in-flight admin lookups reaches MaxInflight.
+var ErrAdminCacheInflightFull = errors.New("runtime: admin cache in-flight limit reached")
 
 // AdminCheckFunc queries whether userID is an admin in peer.
 type AdminCheckFunc func(ctx context.Context, peer PeerKey, userID int64) (bool, error)
 
 // AdminCacheConfig configures the bounded, singleflight-deduplicated AdminCache.
 type AdminCacheConfig struct {
-	TTL        time.Duration
-	MaxEntries int
-	RPCTimeout time.Duration
-	RootCtx    context.Context
-	Check      AdminCheckFunc
-	Now        func() time.Time
+	TTL         time.Duration
+	MaxEntries  int
+	MaxInflight int
+	RPCTimeout  time.Duration
+	RootCtx     context.Context
+	Check       AdminCheckFunc
+	Now         func() time.Time
 }
 
 type adminCacheKey struct {
@@ -33,6 +40,7 @@ type adminCacheKey struct {
 type adminCacheEntry struct {
 	isAdmin   bool
 	expiresAt time.Time
+	elem      *list.Element
 }
 
 type adminInflightCall struct {
@@ -43,21 +51,27 @@ type adminInflightCall struct {
 	waiters int
 }
 
-// AdminCache caches per-(PeerKey, UserID) admin checks with bounded capacity,
-// fixed TTL (default 10s), singleflight deduplication using a detached bounded
-// RPC context, and stale-write protection across invalidations.
+// AdminCache caches per-(PeerKey, UserID) admin checks with:
+//   - bounded cache entries (O(1) eviction via container/list + map, zero stale key accumulation),
+//   - bounded unique in-flight lookups (MaxInflight, fail-fast ErrAdminCacheInflightFull),
+//   - generation-isolated singleflight where Invalidate/InvalidatePeer detaches
+//     stale flights so new callers never join invalidated lookups and stale RPCs
+//     never write back or delete newer flights,
+//   - detached bounded RPC context so caller 1 cancellation does not abort caller 2.
 type AdminCache struct {
-	ttl        time.Duration
-	maxEntries int
-	rpcTimeout time.Duration
-	rootCtx    context.Context
-	check      AdminCheckFunc
-	now        func() time.Time
+	ttl         time.Duration
+	maxEntries  int
+	maxInflight int
+	rpcTimeout  time.Duration
+	rootCtx     context.Context
+	check       AdminCheckFunc
+	now         func() time.Time
 
-	mu       sync.Mutex
-	entries  map[adminCacheKey]adminCacheEntry
-	order    []adminCacheKey
-	inflight map[adminCacheKey]*adminInflightCall
+	mu             sync.Mutex
+	entries        map[adminCacheKey]adminCacheEntry
+	lruList        *list.List
+	inflight       map[adminCacheKey]*adminInflightCall
+	activeInflight int
 }
 
 // NewAdminCache validates cfg and constructs an AdminCache.
@@ -71,6 +85,9 @@ func NewAdminCache(cfg AdminCacheConfig) (*AdminCache, error) {
 	if cfg.TTL <= 0 {
 		cfg.TTL = defaultAdminCacheTTL
 	}
+	if cfg.MaxInflight <= 0 {
+		cfg.MaxInflight = defaultAdminCacheMaxInflight
+	}
 	if cfg.RPCTimeout <= 0 {
 		cfg.RPCTimeout = defaultAdminCacheRPCTimeout
 	}
@@ -81,15 +98,16 @@ func NewAdminCache(cfg AdminCacheConfig) (*AdminCache, error) {
 		cfg.Now = time.Now
 	}
 	return &AdminCache{
-		ttl:        cfg.TTL,
-		maxEntries: cfg.MaxEntries,
-		rpcTimeout: cfg.RPCTimeout,
-		rootCtx:    cfg.RootCtx,
-		check:      cfg.Check,
-		now:        cfg.Now,
-		entries:    make(map[adminCacheKey]adminCacheEntry, cfg.MaxEntries),
-		order:      make([]adminCacheKey, 0, cfg.MaxEntries),
-		inflight:   make(map[adminCacheKey]*adminInflightCall),
+		ttl:         cfg.TTL,
+		maxEntries:  cfg.MaxEntries,
+		maxInflight: cfg.MaxInflight,
+		rpcTimeout:  cfg.RPCTimeout,
+		rootCtx:     cfg.RootCtx,
+		check:       cfg.Check,
+		now:         cfg.Now,
+		entries:     make(map[adminCacheKey]adminCacheEntry, cfg.MaxEntries),
+		lruList:     list.New(),
+		inflight:    make(map[adminCacheKey]*adminInflightCall),
 	}, nil
 }
 
@@ -100,8 +118,24 @@ func (c *AdminCache) Len() int {
 	return len(c.entries)
 }
 
-// InflightWaiters returns the number of callers currently awaiting an in-flight
-// lookup for (peer, userID).
+// EvictionQueueLen returns the cardinality of the internal eviction list
+// (invariant: always equals Len() <= MaxEntries).
+func (c *AdminCache) EvictionQueueLen() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lruList.Len()
+}
+
+// ActiveInflight returns the total number of currently executing RPC flights
+// (including invalidated-but-still-running flights).
+func (c *AdminCache) ActiveInflight() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeInflight
+}
+
+// InflightWaiters returns the number of callers currently awaiting the active
+// non-invalidated flight for (peer, userID).
 func (c *AdminCache) InflightWaiters(peer PeerKey, userID int64) int {
 	key := adminCacheKey{peer: peer, userID: userID}
 	c.mu.Lock()
@@ -112,31 +146,33 @@ func (c *AdminCache) InflightWaiters(peer PeerKey, userID int64) int {
 	return 0
 }
 
-// Invalidate removes any cached entry for (peer, userID) and marks any
-// currently in-flight lookup for that key as stale so it will not repopulate
-// the cache.
+// Invalidate removes any cached entry for (peer, userID) and detaches any
+// currently in-flight lookup for that key so subsequent callers never join the
+// stale flight and the stale RPC cannot populate the cache.
 func (c *AdminCache) Invalidate(peer PeerKey, userID int64) {
 	key := adminCacheKey{peer: peer, userID: userID}
 	c.mu.Lock()
-	delete(c.entries, key)
+	c.deleteEntryLocked(key)
 	if call, ok := c.inflight[key]; ok {
 		call.stale = true
+		delete(c.inflight, key)
 	}
 	c.mu.Unlock()
 }
 
-// InvalidatePeer removes all cached entries for peer and marks any in-flight
-// lookups for peer as stale.
+// InvalidatePeer removes all cached entries for peer and detaches all in-flight
+// lookups for peer.
 func (c *AdminCache) InvalidatePeer(peer PeerKey) {
 	c.mu.Lock()
 	for k := range c.entries {
 		if k.peer == peer {
-			delete(c.entries, k)
+			c.deleteEntryLocked(k)
 		}
 	}
 	for k, call := range c.inflight {
 		if k.peer == peer {
 			call.stale = true
+			delete(c.inflight, k)
 		}
 	}
 	c.mu.Unlock()
@@ -158,36 +194,47 @@ func (c *AdminCache) IsAdmin(ctx context.Context, peer PeerKey, userID int64) (b
 	c.mu.Lock()
 	if ent, ok := c.entries[key]; ok {
 		if now.Before(ent.expiresAt) {
+			c.lruList.MoveToBack(ent.elem)
 			c.mu.Unlock()
 			return ent.isAdmin, nil
 		}
-		delete(c.entries, key)
+		c.deleteEntryLocked(key)
 	}
 
 	call, exists := c.inflight[key]
 	if !exists {
+		if c.activeInflight >= c.maxInflight {
+			c.mu.Unlock()
+			return false, ErrAdminCacheInflightFull
+		}
 		call = &adminInflightCall{done: make(chan struct{}), waiters: 1}
 		c.inflight[key] = call
+		c.activeInflight++
 		c.mu.Unlock()
 
 		// Execute the singleflight RPC with a detached bounded context derived from
 		// rootCtx so caller 1 cancellation does not abort caller 2.
-		go func() {
+		go func(flight *adminInflightCall) {
 			rpcCtx, cancel := context.WithTimeout(c.rootCtx, c.rpcTimeout)
 			defer cancel()
 
 			isAdmin, err := c.check(rpcCtx, peer, userID)
 
 			c.mu.Lock()
-			call.isAdmin = isAdmin
-			call.err = err
-			if err == nil && !call.stale {
+			c.activeInflight--
+			flight.isAdmin = isAdmin
+			flight.err = err
+			if err == nil && !flight.stale {
 				c.putLocked(key, isAdmin, c.now().Add(c.ttl))
 			}
-			delete(c.inflight, key)
-			close(call.done)
+			// Only delete c.inflight[key] if it still points to THIS flight;
+			// a newer generation flight after Invalidate must not be disturbed.
+			if c.inflight[key] == flight {
+				delete(c.inflight, key)
+			}
+			close(flight.done)
 			c.mu.Unlock()
-		}()
+		}(call)
 	} else {
 		call.waiters++
 		c.mu.Unlock()
@@ -201,17 +248,38 @@ func (c *AdminCache) IsAdmin(ctx context.Context, peer PeerKey, userID int64) (b
 	}
 }
 
-func (c *AdminCache) putLocked(key adminCacheKey, isAdmin bool, expiresAt time.Time) {
-	if _, exists := c.entries[key]; !exists {
-		for len(c.entries) >= c.maxEntries && len(c.order) > 0 {
-			oldest := c.order[0]
-			c.order = c.order[1:]
-			delete(c.entries, oldest)
+func (c *AdminCache) deleteEntryLocked(key adminCacheKey) {
+	if ent, ok := c.entries[key]; ok {
+		if ent.elem != nil {
+			c.lruList.Remove(ent.elem)
 		}
-		c.order = append(c.order, key)
+		delete(c.entries, key)
 	}
+}
+
+func (c *AdminCache) putLocked(key adminCacheKey, isAdmin bool, expiresAt time.Time) {
+	if ent, exists := c.entries[key]; exists {
+		ent.isAdmin = isAdmin
+		ent.expiresAt = expiresAt
+		c.lruList.MoveToBack(ent.elem)
+		c.entries[key] = ent
+		return
+	}
+
+	for len(c.entries) >= c.maxEntries {
+		front := c.lruList.Front()
+		if front == nil {
+			break
+		}
+		oldestKey := front.Value.(adminCacheKey)
+		c.lruList.Remove(front)
+		delete(c.entries, oldestKey)
+	}
+
+	elem := c.lruList.PushBack(key)
 	c.entries[key] = adminCacheEntry{
 		isAdmin:   isAdmin,
 		expiresAt: expiresAt,
+		elem:      elem,
 	}
 }
