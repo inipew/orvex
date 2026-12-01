@@ -1,8 +1,8 @@
 # ORVEX — Production Runtime Implementation Plan
 
-**Stage:** Stage 2 — PRB-A (Design Only)  
-**Status:** Revised for Project Owner Review  
-**Baseline:** 5fb2775cdfc87e102255664065a187d1d8454c8d  
+**Stage:** Stage 2 — PRB-A (Design Only)
+**Status:** Revised for Project Owner Review (Corrective Pass)
+**Baseline:** 24df39b301eae5594ff01cf0a9fe551388bc1d43
 **Scope:** Bring the approved Phase 0–3 foundation into a live Telegram userbot process and verify it through PRB-E. Phase 4 is not included or authorized.
 
 ## 1. Execution model and gates
@@ -50,23 +50,24 @@ No production Runner composition in PRB-B. No migration changes. No retry engine
 ### Deliverables
 
 1. Compose the production process in cmd/orvex in this order: config validation → logger/ring → SQLite pools → migrations → typed stores → TaskTracker → Registry/register/Hydrate → FloodWaitMW → Runner.
-2. Add the narrow additive Runner authenticated-session hook specified in production-runtime-design.md. It must run after auth and Self and before StartUpdates, return errors, and be tested for invocation order and failure propagation.
+2. Add the narrow additive Runner authenticated-session hook (`OnAuthenticated`) specified in production-runtime-design.md. Before finalizing its wiring, inspect the pinned `gotd/td` `Client.Run` source (`v0.167.0-alpha.0.0.20261130222920-0cf3869d40b1`) to verify callback invocation count and reconnect semantics. It must run after auth and Self and before StartUpdates, propagate errors, and never construct a duplicate live Dispatcher.
 3. In that hook, construct the P3 ClassAHandler with authenticated SelfID, prefixes, Registry, shared client.API(), TaskTracker, logger, AFK/PMPermit controllers, and ResolvePeer backed by Runner.PeersManager().
-4. Construct one Dispatcher with the ClassAHandler and OnReadyChange wired to Runner.SetDispatcherAcceptingRev. Start it before Runner starts updates. Do not construct a process-global singleton TGResponder; the existing ClassAHandler creates a message-scoped TGResponder for each WorkItem.
+4. Construct one Dispatcher with the ClassAHandler and OnReadyChange wired to Runner.SetDispatcherAcceptingRev. Start it before Runner starts updates. Do not construct a process-global singleton TGResponder; the existing ClassAHandler creates a message-scoped TGResponder for each WorkItem. If `StartUpdates`, `prepareBootstrap`, or `updates.Manager.Run` fails or is cancelled after `OnAuthenticated` succeeds, ensure `Dispatcher` is closed cleanly so no worker goroutines leak.
 5. Let Runner.StartUpdates execute its existing prepareBootstrap → updates.Manager.Run lifecycle. OnStart publishes StateInitialized; IsReady becomes true only when the Dispatcher readiness flag is also true.
-6. Add production signal/error handling with one shared ShutdownTimeout. Stop Runner updates, join Runner.Run, close Dispatcher, close TaskTracker, close pools only after all users joined, and sync logger last.
+6. Add production signal/error handling following the authoritative Phase 3 shutdown sequence with one shared `ORVEX_SHUTDOWN_TIMEOUT`: receive signal & create `shutdownCtx` → `Runner.StopUpdates(shutdownCtx)` → cancel `runCtx` & join `Runner.Run` / `Client.Run` → `Dispatcher.Close(shutdownCtx)` → `TaskTracker.Close(shutdownCtx)` → `pools.Close()` only after all three joined → `logger.Sync()` last. Continue safe best-effort close of subsequent components if an earlier step times out, without closing SQLite pools prematurely.
 7. Do not pass the signal context as TaskTracker.RootCtx if that would cancel tracked tasks before the ordered shutdown. TaskTracker.Close owns task cancellation.
 8. Update main tests and add composition tests using the existing tgmock/fakes. No live Telegram credentials in automated CI.
 
 ### Required tests
 
 - Exact startup order and failure at each construction stage.
-- Authenticated hook is invoked after Self and before StartUpdates.
+- Authenticated hook is invoked after Self and before StartUpdates, with invocation semantics verified against pinned `gotd/td`.
 - Hook error prevents updates.Manager startup.
+- Startup failure or cancellation after `OnAuthenticated` starts `Dispatcher` (e.g., `StartUpdates` / `prepareBootstrap` failure) closes `Dispatcher` cleanly with no leaked workers.
 - Dispatcher starts before updates are admitted; IsReady remains false until both gates are true.
 - End-to-end Runner → Dispatcher → ClassAHandler → Registry → Responder using tgmock.
-- Signal and fatal-error shutdown paths use one deadline and preserve dependency close order.
-- Timeout path does not close SQLite pools while Runner, Dispatcher, or TaskTracker may still access them.
+- Signal and fatal-error shutdown paths use one shared deadline and preserve Phase 3 dependency close order.
+- Sequential shutdown failure/timeout paths (`Runner.StopUpdates` timeout, `Runner.Run` join timeout, `Dispatcher.Close` timeout, `TaskTracker.Close` timeout): subsequent safe best-effort close steps still run, and SQLite pools are NOT closed while any component may still access them.
 
 ## 4. PRB-D — Reconnect, Checkpoint & Reliability Hardening
 

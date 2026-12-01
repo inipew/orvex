@@ -1,8 +1,8 @@
 # ORVEX — Production Runtime Design
 
-**Stage:** Stage 2 — PRB-A (Design Only)  
-**Status:** Revised for Project Owner Review  
-**Baseline:** 5fb2775cdfc87e102255664065a187d1d8454c8d  
+**Stage:** Stage 2 — PRB-A (Design Only)
+**Status:** Revised for Project Owner Review (Corrective Pass)
+**Baseline:** 24df39b301eae5594ff01cf0a9fe551388bc1d43
 **Scope:** Compose the approved Phase 0–3 foundation into a live Telegram userbot process without introducing parallel runtime, persistence, RPC, or retry engines.
 
 ## 1. Purpose and binding constraints
@@ -51,12 +51,13 @@ The current Runner.Run implementation authenticates, obtains client.Self(ctx), a
 
 PRB-C MUST add one narrow, error-returning authenticated-session hook to RunnerConfig (proposed name: OnAuthenticated). Its contract:
 
-1. Runner.Run calls it once per Runner.Run invocation, after authentication and successful client.Self(ctx), and before StartUpdates.
+1. Runner.Run calls it after authentication and successful client.Self(ctx), and before StartUpdates.
 2. It receives the callback context and authenticated Self identity (prefer the minimum required values: user ID and bot flag; do not expose mutable application state).
 3. It may construct ClassAHandler and Dispatcher, wire Dispatcher.OnReadyChange to Runner.SetDispatcherAcceptingRev, and call Dispatcher.Start().
 4. It returns an error. A construction or Dispatcher.Start error aborts startup and is returned by Runner.Run; it must not be swallowed.
-5. It must not start another Runner, client, update manager, or worker system.
-6. The callback is not a reconnect supervisor. gotd Client.Run invokes its callback on successful session initialization; gotd's internal connection reconnect loop remains the transport recovery owner. Tests must pin the expected callback invocation count against the selected gotd version.
+5. Startup-failure cleanup: if OnAuthenticated constructs and starts Dispatcher and a subsequent step (StartUpdates, prepareBootstrap, or updates.Manager.Run) fails or is cancelled, the composition owner MUST close Dispatcher before Runner.Run returns so no worker goroutines remain alive after failed startup.
+6. It must not start another Runner, client, update manager, or worker system, and must never construct a second live Dispatcher without closing any prior instance.
+7. Pinned-source verification requirement: PRB-C MUST NOT assume that gotd Client.Run invokes its callback only once across the entire process lifetime or across reconnects without inspecting the pinned gotd/td source (v0.167.0-alpha.0.0.20261130222920-0cf3869d40b1). Implementation and tests must verify the exact invocation count and reconnect semantics against that pinned revision.
 
 This hook is an additive lifecycle integration seam, not a second runtime. The existing Runner.Run behavior should remain source-compatible when the hook is nil. The exact exported signature must be finalized against the pinned gotd and current Runner API during PRB-C.
 
@@ -159,17 +160,19 @@ Runner owns updates.Manager generations and exposes explicit StartUpdates, StopU
 
 ## 9. Graceful shutdown contract
 
-Use one shared shutdown context created from context.Background() with ORVEX_SHUTDOWN_TIMEOUT. Do not create a fresh full timeout for each step.
+**Authoritative contract & supersession:** The Phase 3 shutdown contract (`docs/design/phase3-runtime-design.md`, Section 4) is the **sole authoritative operational shutdown sequence** for ORVEX. Earlier high-level architecture summaries in the research baseline (D09 / D13, where `TaskTracker` was listed before `Runner` or `Dispatcher`) are superseded by the Phase 3 ownership order below.
 
-1. Cancel the run context so no new authenticated startup or update work is initiated.
-2. Call Runner.StopUpdates(shutdownCtx), which marks Runner not ready, requests manager cancellation, and joins the active updates.Manager and in-flight restart operation.
-3. Wait for Runner.Run / gotd Client.Run to return. This ensures the Client.Run callback and its lifecycle cleanup have completed.
-4. Call Dispatcher.Close(shutdownCtx). It stops admission, cancels worker contexts, resolves/fails queued work according to the existing Dispatcher contract, and joins workers. Do not describe this as guaranteeing every queued side effect completed.
-5. Call TaskTracker.Close(shutdownCtx). It rejects new tasks, cancels active task contexts, and waits cooperatively for task goroutines. This is cancel-and-join, not an unconditional drain guarantee. Use TaskTracker.Snapshot() for bounded unfinished-task diagnostics.
-6. Only if Runner, Dispatcher, and TaskTracker have all joined successfully, call pools.Close(). Never close SQLite pools while an update handler or tracked task may still access them.
-7. Call logger.Sync() last, preserving the primary runtime/shutdown error and reporting sync errors without exposing secrets.
+Use one shared shutdown context (`shutdownCtx`) created from `context.Background()` with `ORVEX_SHUTDOWN_TIMEOUT` when the shutdown signal is received. Do not create a fresh full timeout for each step.
 
-If a join step times out, continue best-effort cancellation/join of later components where safe, but do not close SQLite pools while any component may still use them. Return non-zero and let process termination reclaim remaining resources. Do not claim goroutines were forcibly stopped; Go cancellation is cooperative.
+1. Receive shutdown signal (`SIGINT` / `SIGTERM`) and create one shared `shutdownCtx` bounded by `ORVEX_SHUTDOWN_TIMEOUT`.
+2. Stop accepting new updates via `Runner.StopUpdates(shutdownCtx)`, which marks `Runner` not ready, requests manager cancellation, and joins the active `updates.Manager` and any in-flight `RestartUpdates`.
+3. Cancel `runCtx` (if still active from pre-`StartUpdates` startup/auth) and wait for `Runner.Run` / `gotd Client.Run` to return so the `Client.Run` callback and its cleanup have completed. Cancelling `runCtx` bounds startup/auth cancellation without altering the Phase 3 ownership order.
+4. Call `Dispatcher.Close(shutdownCtx)`. It stops admission, cancels worker contexts, resolves/fails queued work according to the existing `Dispatcher` contract, and joins workers. Do not describe this as guaranteeing every queued side effect completed.
+5. Call `TaskTracker.Close(shutdownCtx)`. It rejects new tasks, cancels active task contexts, and waits cooperatively for task goroutines. This is cancel-and-join, not an unconditional drain guarantee. Use `TaskTracker.Snapshot()` for bounded unfinished-task diagnostics.
+6. Close SQLite pools (`pools.Close()`) **only** after `Runner`, `Dispatcher`, and `TaskTracker` have all joined successfully. Never close SQLite pools while an update handler or tracked task may still access them.
+7. Call `logger.Sync()` last, preserving the primary runtime/shutdown error and reporting sync errors without exposing secrets.
+
+If any step fails or times out, continue safe best-effort cancellation and close of subsequent lifecycle components (e.g., `Dispatcher.Close` and `TaskTracker.Close` must still be attempted if `Runner.StopUpdates` or `Runner.Run` join times out), **never** close SQLite pools while any component may still be running, exit non-zero, and let process termination reclaim remaining resources. Do not claim goroutines were forcibly stopped; Go cancellation is cooperative.
 
 The signal context must not be passed as TaskTracker.RootCtx if that would cancel tracked tasks before the ordered shutdown begins. TaskTracker.Close owns cancellation. Dispatcher worker cancellation is owned by Dispatcher.Close.
 
