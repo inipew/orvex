@@ -55,7 +55,7 @@ All command and passive-handler Telegram sends use the existing `Responder`; no 
 1. **`internal/plugins/registry.go`:**
    - Add `Description string`, `Usage string`, `Hidden bool` to `CommandDef` and `CommandMeta`.
    - Add `Protected bool` to `PluginDef`; `DisablePlugin` returns `ErrPluginProtected` if `Protected == true`.
-   - Add `Registry.ListCommands() []ResolvedCommand` returning a sorted defensive slice of canonical primary commands (no duplicate alias entries) for `help`.
+   - Add `Registry.ListCommands() []ResolvedCommand` returning one sorted entry per canonical primary command (no duplicate alias entries), with defensive copies of `Aliases`/`Flags` and the current `Enabled` state. Because `ResolvedCommand` also has a `Config` field, `ListCommands` must leave `Config == nil` (do not copy or expose plugin configuration to `help`).
 2. **`internal/observability/`:**
    - Add `RingBuffer` (`MaxEntries = 200`, `MaxLineBytes = 512`) wired *after* `redactingCore` so `logs` reads only bounded, already-redacted structured log lines.
 3. **`internal/runtime/tasktracker.go`:**
