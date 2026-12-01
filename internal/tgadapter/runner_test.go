@@ -2,17 +2,21 @@ package tgadapter
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/tgmock"
 
 	"github.com/inipew/orvex/internal/runtime"
@@ -1878,4 +1882,58 @@ func TestRunnerOnAuthenticatedHookOrderingAndFailure(t *testing.T) {
 			t.Fatal("updates.Manager must not start when OnAuthenticated returns an error")
 		}
 	})
+}
+
+func TestRunnerNonInteractiveUnauthorizedSession(t *testing.T) {
+	ctx := context.Background()
+	mock := tgmock.NewRequire(t)
+	mock.ExpectCall(&tg.UsersGetUsersRequest{
+		ID: []tg.InputUserClass{&tg.InputUserSelf{}},
+	}).ThenRPCErr(tgerr.New(401, "AUTH_KEY_UNREGISTERED"))
+
+	api := tg.NewClient(mock)
+	authClient := auth.NewClient(api, rand.Reader, 12345, "0123456789abcdef")
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.cfg.Authenticator = nil
+
+	selfCalled := false
+	onAuthCalled := false
+	mgrCalled := false
+	r.cfg.OnAuthenticated = func(context.Context, int64, bool) error {
+		onAuthCalled = true
+		return nil
+	}
+	r.runMgr = func(context.Context, *updates.Manager, updates.API, int64, updates.AuthOptions) error {
+		mgrCalled = true
+		return nil
+	}
+
+	err := r.runAuthenticatedSession(
+		ctx,
+		func(c context.Context) error {
+			return r.ensureAuthenticated(c, authClient)
+		},
+		func(context.Context) (*tg.User, error) {
+			selfCalled = true
+			return &tg.User{ID: 42}, nil
+		},
+		api,
+	)
+	if err == nil || !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("err = %v, want unauthorized authentication error", err)
+	}
+	if selfCalled {
+		t.Fatal("client.Self must not be called when Auth.Status is unauthorized")
+	}
+	if onAuthCalled {
+		t.Fatal("OnAuthenticated must not be called when Auth.Status is unauthorized")
+	}
+	if mgrCalled {
+		t.Fatal("updates.Manager.Run must not be called when Auth.Status is unauthorized")
+	}
+	if r.State() != StateStopped || r.IsReady() {
+		t.Fatalf("Runner must remain stopped and not ready (state=%q, ready=%v)", r.State(), r.IsReady())
+	}
+	mock.Expect()
 }

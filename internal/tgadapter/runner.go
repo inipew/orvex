@@ -299,26 +299,30 @@ func (r *Runner) Run(ctx context.Context) error {
 		return r.runAuthenticatedSession(
 			ctx,
 			func(c context.Context) error {
-				if r.cfg.Authenticator != nil {
-					flow := auth.NewFlow(r.cfg.Authenticator, auth.SendCodeOptions{})
-					if err := r.client.Auth().IfNecessary(c, flow); err != nil {
-						return fmt.Errorf("tgadapter: auth flow: %w", err)
-					}
-					return nil
-				}
-				status, err := r.client.Auth().Status(c)
-				if err != nil {
-					return fmt.Errorf("tgadapter: auth status: %w", err)
-				}
-				if !status.Authorized {
-					return errors.New("tgadapter: session is not authorized and no Authenticator was provided")
-				}
-				return nil
+				return r.ensureAuthenticated(c, r.client.Auth())
 			},
 			r.client.Self,
 			r.client.API(),
 		)
 	})
+}
+
+func (r *Runner) ensureAuthenticated(ctx context.Context, authClient *auth.Client) error {
+	if r.cfg.Authenticator != nil {
+		flow := auth.NewFlow(r.cfg.Authenticator, auth.SendCodeOptions{})
+		if err := authClient.IfNecessary(ctx, flow); err != nil {
+			return fmt.Errorf("tgadapter: auth flow: %w", err)
+		}
+		return nil
+	}
+	status, err := authClient.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("tgadapter: auth status: %w", err)
+	}
+	if !status.Authorized {
+		return errors.New("tgadapter: session is not authorized and no Authenticator was provided")
+	}
+	return nil
 }
 
 func (r *Runner) runAuthenticatedSession(
