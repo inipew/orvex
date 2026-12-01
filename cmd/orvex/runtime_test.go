@@ -383,7 +383,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, runner, func() {}, runDone, disp, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, runner, func() {}, runDone, func() managedDispatcher { return disp }, tracker, pools, nil, true)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want DeadlineExceeded", err)
 		}
@@ -414,7 +414,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, runner, func() {}, neverExits, disp, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, runner, func() {}, neverExits, func() managedDispatcher { return disp }, tracker, pools, nil, true)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want DeadlineExceeded", err)
 		}
@@ -445,7 +445,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, nil, nil, nil, disp, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, nil, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
 		if !errors.Is(err, runtime.ErrShutdownTimeout) {
 			t.Fatalf("err = %v, want ErrShutdownTimeout", err)
 		}
@@ -476,4 +476,74 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			t.Fatalf("pools.Writer was closed prematurely: %v", pingErr)
 		}
 	})
+}
+
+func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T) {
+	deps, _ := makeTestDeps(t, 2*time.Second)
+	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+
+	inNewDispatcher := make(chan struct{})
+	releaseNewDispatcher := make(chan struct{})
+
+	var realDisp *runtime.Dispatcher
+	var dispClosed atomic.Bool
+	deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
+		close(inNewDispatcher)
+		<-releaseNewDispatcher
+		d, err := runtime.NewDispatcher(cfg)
+		if err != nil {
+			return nil, err
+		}
+		realDisp = d
+		return &recordingDispatcher{
+			inner:   d,
+			onClose: func() { dispClosed.Store(true) },
+		}, nil
+	}
+
+	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+		return &fakeManagedRunner{
+			cfg: cfg,
+			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				return rCfg.OnAuthenticated(runCtx, 100, false)
+			},
+		}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProductionWithDeps(ctx, deps)
+	}()
+
+	select {
+	case <-inNewDispatcher:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter newDispatcher inside OnAuthenticated")
+	}
+
+	// Trigger shutdown while OnAuthenticated is mid-flight, then release it.
+	cancel()
+	// Give orderedShutdown a moment to call StopUpdates and cancelRun before releasing newDispatcher.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseNewDispatcher)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runProductionWithDeps = %v, want nil on signaled shutdown", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
+	}
+
+	if realDisp == nil {
+		t.Fatal("expected Dispatcher to be constructed")
+	}
+	if !dispClosed.Load() || realDisp.IsAccepting() {
+		t.Fatalf("expected Dispatcher to be closed even when constructed concurrently with shutdown (closed=%v, accepting=%v)",
+			dispClosed.Load(), realDisp.IsAccepting())
+	}
 }

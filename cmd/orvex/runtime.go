@@ -102,7 +102,18 @@ func (lc *liveComposition) handleUpdate(ctx context.Context, u tg.UpdatesClass) 
 	return (*dp).Handle(ctx, u)
 }
 
-func (lc *liveComposition) onAuthenticated(_ context.Context, userID int64, _ bool) error {
+func (lc *liveComposition) currentDispatcher() managedDispatcher {
+	dp := lc.dispatcher.Load()
+	if dp == nil {
+		return nil
+	}
+	return *dp
+}
+
+func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if lc.dispatcher.Load() != nil {
 		return errors.New("orvex: duplicate OnAuthenticated invocation with live dispatcher")
 	}
@@ -163,6 +174,10 @@ func (lc *liveComposition) onAuthenticated(_ context.Context, userID int64, _ bo
 	if err := disp.Start(); err != nil {
 		_ = disp.Close(context.Background())
 		return fmt.Errorf("start dispatcher: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = disp.Close(context.Background())
+		return err
 	}
 	lc.dispatcher.Store(&disp)
 	return nil
@@ -323,11 +338,6 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 	closeTrackerOnEarlyExit = false
 	cleanupPools = false
 
-	var disp managedDispatcher
-	if dp := comp.dispatcher.Load(); dp != nil {
-		disp = *dp
-	}
-
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), tgCfg.ShutdownTimeout)
 	defer cancelShut()
 
@@ -336,7 +346,7 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 		waitRunDone = runDone
 	}
 
-	shutErr := orderedShutdown(shutCtx, runner, cancelRun, waitRunDone, disp, tracker, pools, logger, signaled)
+	shutErr := orderedShutdown(shutCtx, runner, cancelRun, waitRunDone, comp.currentDispatcher, tracker, pools, logger, signaled)
 	if runErr != nil && !(signaled && errors.Is(runErr, context.Canceled)) {
 		if shutErr != nil {
 			return errors.Join(runErr, shutErr)
@@ -356,7 +366,7 @@ func orderedShutdown(
 	runner managedRunner,
 	cancelRun context.CancelFunc,
 	runDone <-chan error,
-	disp managedDispatcher,
+	getDispatcher func() managedDispatcher,
 	tracker managedTracker,
 	pools *sqlite.Pools,
 	logger *zap.Logger,
@@ -388,6 +398,12 @@ func orderedShutdown(
 		}
 	}
 
+	// Snapshot Dispatcher ONLY after Runner.Run has joined (or join timed out) so
+	// a concurrent OnAuthenticated hook cannot publish a Dispatcher after snapshot.
+	var disp managedDispatcher
+	if getDispatcher != nil {
+		disp = getDispatcher()
+	}
 	if disp != nil {
 		if err := disp.Close(shutCtx); err != nil {
 			dispJoined = false
