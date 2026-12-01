@@ -25,6 +25,15 @@ func TestRingBufferBoundsAndRedaction(t *testing.T) {
 		t.Fatalf("unexpected circular bounds: first=%q last=%q", tail[0], tail[len(tail)-1])
 	}
 
+	// 1b. Capacity above DefaultRingBufferEntries is clamped to 200.
+	rbClamped := NewRingBuffer(DefaultRingBufferEntries + 500)
+	for i := 0; i < DefaultRingBufferEntries+50; i++ {
+		_, _ = fmt.Fprintf(rbClamped, "clamped-%03d\n", i)
+	}
+	if clampedTail := rbClamped.Tail(DefaultRingBufferEntries + 50); len(clampedTail) != DefaultRingBufferEntries {
+		t.Fatalf("clamped Tail len = %d, want %d", len(clampedTail), DefaultRingBufferEntries)
+	}
+
 	// 2. Per-line 512-byte UTF-8-safe truncation.
 	rb2 := NewRingBuffer(4)
 	longLine := strings.Repeat("a", MaxRingBufferLineBytes+100)

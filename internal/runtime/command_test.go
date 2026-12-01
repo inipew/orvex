@@ -728,3 +728,31 @@ func TestChatOptOutMWLogsSkippedOutcome(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandContextPreservesDispatchedAt(t *testing.T) {
+	ts := time.Now().Add(-10 * time.Millisecond)
+	var seen time.Time
+	chain := BuildCommandChain(
+		CommandPolicy{Name: "ping", AllowedScopes: ScopeAll, Public: true},
+		nil,
+		nil,
+		nil,
+		func(c *CommandContext) error {
+			seen = c.DispatchedAt
+			return nil
+		},
+	)
+	if err := chain(&CommandContext{
+		Ctx:          context.Background(),
+		SelfID:       1,
+		SenderID:     1,
+		Peer:         PeerKey{Kind: PeerUser, ID: 1},
+		Command:      "ping",
+		DispatchedAt: ts,
+	}); err != nil {
+		t.Fatalf("chain: %v", err)
+	}
+	if !seen.Equal(ts) {
+		t.Fatalf("DispatchedAt = %v, want %v", seen, ts)
+	}
+}

@@ -99,18 +99,19 @@ func execDiag(t *testing.T, reg *plugins.Registry, senderID, selfID int64, entit
 	}
 	resp := &fakeResponder{}
 	err = reg.ExecuteCommand(&runtime.CommandContext{
-		Ctx:       context.Background(),
-		SelfID:    selfID,
-		SenderID:  senderID,
-		Peer:      runtime.PeerKey{Kind: runtime.PeerUser, ID: senderID},
-		MessageID: 42,
-		Command:   parsed.Command,
-		Prefix:    parsed.Prefix,
-		Args:      parsed.Args,
-		Flags:     parsed.Flags,
-		RawText:   "." + raw,
-		Entities:  entities,
-		Responder: resp,
+		Ctx:          context.Background(),
+		SelfID:       selfID,
+		SenderID:     senderID,
+		Peer:         runtime.PeerKey{Kind: runtime.PeerUser, ID: senderID},
+		MessageID:    42,
+		Command:      parsed.Command,
+		Prefix:       parsed.Prefix,
+		Args:         parsed.Args,
+		Flags:        parsed.Flags,
+		RawText:      "." + raw,
+		Entities:     entities,
+		DispatchedAt: time.Now().Add(-15 * time.Millisecond),
+		Responder:    resp,
 	})
 	return resp.last(), err
 }
@@ -152,10 +153,25 @@ func TestDiagnosticsAuthPingIDInfoLogsAndSetLevel(t *testing.T) {
 		}
 	}
 
-	// 2. ping (alias p) reports local dispatch processing time.
+	// 2. ping (alias p) reports local dispatch processing time from DispatchedAt,
+	// and reports unavailable when DispatchedAt is zero.
 	pingOut, err := execDiag(t, reg, sudoID, ownerID, entities, "p")
-	if err != nil || !strings.Contains(pingOut, "Local dispatch processing time") {
+	if err != nil || !strings.Contains(pingOut, "Local dispatch processing time:") || strings.Contains(pingOut, "unavailable") {
 		t.Fatalf("ping = (%q, %v)", pingOut, err)
+	}
+	zeroResp := &fakeResponder{}
+	if err := reg.ExecuteCommand(&runtime.CommandContext{
+		Ctx:       context.Background(),
+		SelfID:    ownerID,
+		SenderID:  sudoID,
+		Peer:      runtime.PeerKey{Kind: runtime.PeerUser, ID: sudoID},
+		Command:   "ping",
+		Responder: zeroResp,
+	}); err != nil {
+		t.Fatalf("ping with zero DispatchedAt: %v", err)
+	}
+	if !strings.Contains(zeroResp.last(), "unavailable") {
+		t.Fatalf("expected unavailable message for zero DispatchedAt, got: %s", zeroResp.last())
 	}
 
 	// 3. id & info redact AccessHash and Phone.
@@ -215,6 +231,12 @@ func TestDiagnosticsCancelLifecycleAndUncooperativeShutdown(t *testing.T) {
 		t.Fatalf("cancel unknown = (%q, %v)", out, err)
 	}
 
+	// 1b. Invalid argument combination cancel -l <id> rejected with usage hint.
+	badCancelOut, err := execDiag(t, reg, ownerID, ownerID, runtime.EntityContext{}, "cancel -l 123")
+	if err != nil || !strings.Contains(badCancelOut, "Usage: cancel") {
+		t.Fatalf("cancel -l 123 = (%q, %v)", badCancelOut, err)
+	}
+
 	// 2. Active task listed via Snapshot() and cancelled cooperatively.
 	started := make(chan struct{})
 	cancelled := make(chan struct{})
@@ -244,17 +266,40 @@ func TestDiagnosticsCancelLifecycleAndUncooperativeShutdown(t *testing.T) {
 		t.Fatal("timed out waiting for cooperative task cancellation")
 	}
 
-	// 3. Concurrent cancel calls under -race.
+	// 3. Concurrent cancel calls under -race (no t.Fatalf inside goroutines).
+	errCh := make(chan error, 16)
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = execDiag(t, reg, ownerID, ownerID, runtime.EntityContext{}, fmt.Sprintf("cancel %d", id))
-			_, _ = execDiag(t, reg, ownerID, ownerID, runtime.EntityContext{}, "cancel -l")
+			errCh <- reg.ExecuteCommand(&runtime.CommandContext{
+				Ctx:       context.Background(),
+				SelfID:    ownerID,
+				SenderID:  ownerID,
+				Peer:      runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID},
+				Command:   "cancel",
+				Args:      []string{fmt.Sprintf("%d", id)},
+				Responder: &fakeResponder{},
+			})
+			errCh <- reg.ExecuteCommand(&runtime.CommandContext{
+				Ctx:       context.Background(),
+				SelfID:    ownerID,
+				SenderID:  ownerID,
+				Peer:      runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID},
+				Command:   "cancel",
+				Flags:     map[string]runtime.FlagValue{"list": {Bool: true}},
+				Responder: &fakeResponder{},
+			})
 		}()
 	}
 	wg.Wait()
+	close(errCh)
+	for gErr := range errCh {
+		if gErr != nil {
+			t.Fatalf("concurrent cancel ExecuteCommand: %v", gErr)
+		}
+	}
 
 	// 4. Uncooperative task followed by bounded TaskTracker.Close().
 	releaseStubborn := make(chan struct{})

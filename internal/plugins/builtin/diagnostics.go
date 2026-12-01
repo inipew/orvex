@@ -122,9 +122,12 @@ func handlePing(c *runtime.CommandContext) error {
 	if c == nil || c.Responder == nil {
 		return errors.New("builtin: invalid command context")
 	}
-	start := time.Now()
-	// Monotonic elapsed time of local command dispatch processing (not Telegram RTT).
-	elapsed := time.Since(start)
+	if c.DispatchedAt.IsZero() {
+		_, err := c.Responder.EditOrReply(c.Ctx, "Pong! Local dispatch processing time: unavailable (no dispatch timestamp).")
+		return err
+	}
+	// Monotonic elapsed time from dispatch entry until handler execution (not Telegram RTT).
+	elapsed := time.Since(c.DispatchedAt)
 	_, err := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Pong! Local dispatch processing time: %s", elapsed.Round(time.Microsecond)))
 	return err
 }
@@ -292,6 +295,11 @@ func handleCancel(c *runtime.CommandContext, tracker *runtime.TaskTracker) error
 	}
 	if tracker == nil {
 		_, err := c.Responder.EditOrReply(c.Ctx, "Task tracker is not configured.")
+		return err
+	}
+
+	if (c.Flags["list"].Bool && len(c.Args) > 0) || len(c.Args) > 1 {
+		_, err := c.Responder.EditOrReply(c.Ctx, "Usage: cancel [--list|-l] | cancel <task_id>")
 		return err
 	}
 
