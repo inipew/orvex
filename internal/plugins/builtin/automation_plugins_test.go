@@ -710,4 +710,79 @@ func TestPMPermitReplayRPCDeliveryAndFailureIdempotency(t *testing.T) {
 	if !errors.Is(err, persistErr) || allowed {
 		t.Fatalf("persistence error = (%v, %v), want (false, %v)", allowed, err, persistErr)
 	}
+
+	// 4. Persistence failure in MarkPMWarningSent after successful RPC must NOT be swallowed:
+	// CheckIncomingPM returns the error, leaves LastWarnSent=false, and replay does not increment warn_count.
+	markErr := errors.New("mark sent failed")
+	const peer4 int64 = 304
+	peerKey4 := runtime.PeerKey{Kind: runtime.PeerUser, ID: peer4}
+	resp4 := &failingReplyResponder{}
+	markFailCtrl := &PMPermitController{
+		reg:         env.reg,
+		store:       &failingMarkSentStore{SQLiteStore: env.store, err: markErr},
+		policyStore: env.store,
+		nowFn:       time.Now,
+	}
+	allowed, err = markFailCtrl.CheckIncomingPM(ctx, ownerID, peer4, 13, false, peerKey4, func() (runtime.Responder, error) {
+		return resp4, nil
+	})
+	if !errors.Is(err, markErr) || allowed {
+		t.Fatalf("MarkPMWarningSent failure = (%v, %v), want (false, %v)", allowed, err, markErr)
+	}
+	if len(resp4.replies) != 1 {
+		t.Fatalf("expected 1 RPC reply before MarkPMWarningSent failure, got %d", len(resp4.replies))
+	}
+	st4, found, err := env.store.GetPMPeer(ctx, ownerID, peer4, 1004)
+	if err != nil || !found || st4.WarnCount != 1 || st4.LastWarnSent {
+		t.Fatalf("peer4 state after MarkPMWarningSent failure = (%+v, %v, %v), want warn_count=1 LastWarnSent=false", st4, found, err)
+	}
+	// Subsequent replay when DB recovers does not increment warn_count and persists LastWarnSent=true.
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer4, 13, false, peerKey4, func() (runtime.Responder, error) {
+		return resp4, nil
+	})
+	if err != nil || allowed {
+		t.Fatalf("replay after MarkPMWarningSent recovery = (%v, %v), want (false, nil)", allowed, err)
+	}
+	st4, found, err = env.store.GetPMPeer(ctx, ownerID, peer4, 1005)
+	if err != nil || !found || st4.WarnCount != 1 || !st4.LastWarnSent {
+		t.Fatalf("peer4 state after recovery replay = (%+v, %v, %v), want warn_count=1 LastWarnSent=true", st4, found, err)
+	}
+
+	// 5. getResponder() returning (nil, nil) must return an explicit error and leave LastWarnSent=false
+	// so replay can deliver the warning without incrementing warn_count.
+	const peer5 int64 = 305
+	peerKey5 := runtime.PeerKey{Kind: runtime.PeerUser, ID: peer5}
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer5, 14, false, peerKey5, func() (runtime.Responder, error) {
+		return nil, nil
+	})
+	if err == nil || allowed {
+		t.Fatalf("nil responder = (%v, %v), want (false, non-nil error)", allowed, err)
+	}
+	st5, found, err := env.store.GetPMPeer(ctx, ownerID, peer5, 1006)
+	if err != nil || !found || st5.WarnCount != 1 || st5.LastWarnSent {
+		t.Fatalf("peer5 state after nil responder = (%+v, %v, %v), want warn_count=1 LastWarnSent=false", st5, found, err)
+	}
+	resp5 := &failingReplyResponder{}
+	allowed, err = env.pmpermit.CheckIncomingPM(ctx, ownerID, peer5, 14, false, peerKey5, func() (runtime.Responder, error) {
+		return resp5, nil
+	})
+	if err != nil || allowed {
+		t.Fatalf("replay with valid responder = (%v, %v), want (false, nil)", allowed, err)
+	}
+	if len(resp5.replies) != 1 {
+		t.Fatalf("expected 1 warning reply on replay after nil responder, got %d", len(resp5.replies))
+	}
+	st5, found, err = env.store.GetPMPeer(ctx, ownerID, peer5, 1007)
+	if err != nil || !found || st5.WarnCount != 1 || !st5.LastWarnSent {
+		t.Fatalf("peer5 state after replay = (%+v, %v, %v), want warn_count=1 LastWarnSent=true", st5, found, err)
+	}
+}
+
+type failingMarkSentStore struct {
+	*appstore.SQLiteStore
+	err error
+}
+
+func (f *failingMarkSentStore) MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error {
+	return f.err
 }

@@ -198,6 +198,21 @@ func (p *PMPermitController) replyStoreError(c *runtime.CommandContext, op strin
 
 // CheckIncomingPM enforces PM Permit on incoming private messages from non-owner
 // users. Returns true if message processing (commands / AFK) may proceed.
+//
+// Delivery semantics: warning delivery is replay-idempotent once the delivery
+// marker (last_warn_sent) is persisted, not universally exactly-once across
+// crashes or post-RPC persistence failures. Because Telegram Reply RPC and
+// SQLite persistence are separate side effects without a cross-system idempotency
+// key:
+//   - If Reply fails or getResponder returns nil/error, last_warn_sent stays 0
+//     and CheckIncomingPM returns an error so update replay can retry delivery
+//     without incrementing warn_count again.
+//   - If Reply succeeds and MarkPMWarningSent succeeds, last_warn_sent becomes 1
+//     and subsequent replays of the same msgID suppress duplicate Reply RPCs.
+//   - If Reply succeeds but MarkPMWarningSent fails, CheckIncomingPM logs and
+//     returns the persistence error instead of swallowing it; last_warn_sent
+//     remains 0, so a subsequent replay will not increment warn_count again but
+//     may send a duplicate warning (at-least-once RPC bias on marker failure).
 func (p *PMPermitController) CheckIncomingPM(
 	ctx context.Context,
 	selfID, senderID int64,
@@ -257,8 +272,11 @@ func (p *PMPermitController) CheckIncomingPM(
 			return false, nil
 		}
 		resp, rErr := getResponder()
-		if rErr != nil || resp == nil {
+		if rErr != nil {
 			return false, rErr
+		}
+		if resp == nil {
+			return false, errors.New("pmpermit: nil responder")
 		}
 		notice := cfg.Message
 		if notice == "" {
@@ -268,8 +286,11 @@ func (p *PMPermitController) CheckIncomingPM(
 		if _, sErr := resp.Reply(ctx, truncateHelpOutput(reply)); sErr != nil {
 			return false, sErr
 		}
-		if mErr := p.store.MarkPMWarningSent(ctx, selfID, senderID, msgID, p.nowFn().Unix()); mErr != nil && p.logger != nil {
-			p.logger.Warn("pmpermit mark warning sent failed", zap.Error(mErr))
+		if mErr := p.store.MarkPMWarningSent(ctx, selfID, senderID, msgID, p.nowFn().Unix()); mErr != nil {
+			if p.logger != nil {
+				p.logger.Warn("pmpermit mark warning sent failed", zap.Error(mErr))
+			}
+			return false, fmt.Errorf("pmpermit mark warning sent: %w", mErr)
 		}
 		return false, nil
 	}
