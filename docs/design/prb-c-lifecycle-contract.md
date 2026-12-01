@@ -107,9 +107,9 @@ Bounded by a single shared `shutCtx` (`ORVEX_SHUTDOWN_TIMEOUT`):
 3. **Cancel `runCtx` + join `Runner.Run`**: cancel startup/client context and wait for `runDone` bounded by `shutCtx` (`runnerJoined`).
 4. **Join in-flight `OnAuthenticated` hooks** (`waitInFlightHooks(shutCtx)`): wait for any already-entered composition hook bounded by `shutCtx` (`hooksJoined`).
 5. **`Dispatcher.Close(shutCtx)`**: take published `Dispatcher` under `mu` and close it bounded by `shutCtx` (`dispJoined`).
-6. **`TaskTracker.Close(shutCtx)`**: **only if `hooksJoined`**, cancel and join tracked tasks bounded by `shutCtx` (`trackerJoined`).
+6. **`TaskTracker.Close(shutCtx)`**: **only if `hooksJoined && dispJoined`**, cancel and join tracked tasks bounded by `shutCtx` (`trackerJoined`). If any hook or `Dispatcher` failed to stop, skip `TaskTracker.Close` so active dependents are not broken.
 7. **`SQLite pools.Close()`**: **only if `runnerJoined && hooksJoined && dispJoined && trackerJoined`**.
-8. **`logger.Sync()`**: last step, preserving primary errors.
+8. **`logger.Sync()`**: last step, called once by `orderedShutdown` (never duplicated by early-exit defer). Because `zap.Logger` and `observability.RingBuffer` are concurrency-safe, best-effort `Sync()` at Step 8 is safe even if a timed-out component logs before process exit, flushing shutdown diagnostics while preserving primary errors.
 
 ---
 
@@ -126,7 +126,7 @@ Bounded by a single shared `shutCtx` (`ORVEX_SHUTDOWN_TIMEOUT`):
 | `C-07` | Shutdown while callback running (finishes before deadline) | Shutdown waits for hook, closes `Dispatcher` before `TaskTracker`, then SQLite |
 | `C-08` | Shutdown after `Dispatcher` published | `StopUpdates` → `Runner.Run` join → `Dispatcher.Close` → `TaskTracker.Close` → `pools.Close` |
 | `C-09` | Runner/hook join timeout while callback active | `TaskTracker` and SQLite NOT closed; timeout error returned; late hook cleans up unpublished `Dispatcher` |
-| `C-10` | `Dispatcher.Close` timeout | `TaskTracker.Close` still runs; SQLite NOT closed |
+| `C-10` | `Dispatcher.Close` timeout | `TaskTracker` and SQLite are NOT closed |
 | `C-11` | `TaskTracker.Close` timeout | SQLite NOT closed |
 | `C-12` | Repeated or concurrent shutdown | Idempotent via `sync.Once` / mutex; no double-close or race |
 | `C-13` | Live pipeline | Update flows `Runner` → `Dispatcher` → `ClassAHandler` → `Registry` → `TGResponder` |

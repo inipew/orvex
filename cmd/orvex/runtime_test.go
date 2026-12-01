@@ -383,7 +383,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, nil, runner, func() {}, runDone, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, runner, func() {}, runDone, nil, func() managedDispatcher { return disp }, tracker, pools, nil, nil, true)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want DeadlineExceeded", err)
 		}
@@ -414,7 +414,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, nil, runner, func() {}, neverExits, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, runner, func() {}, neverExits, nil, func() managedDispatcher { return disp }, tracker, pools, nil, nil, true)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want DeadlineExceeded", err)
 		}
@@ -427,7 +427,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("Dispatcher.Close timeout skips pools.Close and still closes TaskTracker", func(t *testing.T) {
+	t.Run("C-10 Dispatcher.Close timeout skips TaskTracker.Close and pools.Close", func(t *testing.T) {
 		pools := openTestSQLitePools(t)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		defer cancel()
@@ -445,12 +445,12 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, nil, nil, nil, nil, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, nil, nil, nil, nil, func() managedDispatcher { return disp }, tracker, pools, nil, nil, true)
 		if !errors.Is(err, runtime.ErrShutdownTimeout) {
 			t.Fatalf("err = %v, want ErrShutdownTimeout", err)
 		}
-		if !trackerClosed.Load() {
-			t.Fatal("expected TaskTracker.Close to still be called")
+		if trackerClosed.Load() {
+			t.Fatal("TaskTracker.Close must NOT be called when Dispatcher.Close failed/timed out")
 		}
 		if pingErr := pools.Writer.Ping(); pingErr != nil {
 			t.Fatalf("pools.Writer was closed prematurely: %v", pingErr)
@@ -468,7 +468,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			tasks:   []runtime.TaskInfo{{ID: 1, Name: "bg-job"}},
 		}
 
-		err := orderedShutdown(shutCtx, nil, nil, nil, nil, nil, nil, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, nil, nil, nil, nil, nil, tracker, pools, nil, nil, true)
 		if !errors.Is(err, trackerErr) {
 			t.Fatalf("err = %v, want %v", err, trackerErr)
 		}
@@ -618,6 +618,12 @@ func TestRunProductionHookTimeoutSkipsTaskTrackerAndSQLiteClose(t *testing.T) {
 	var realDisp *runtime.Dispatcher
 	var dispClosed atomic.Bool
 	var trackerClosed atomic.Bool
+	var poolsClosed atomic.Bool
+
+	deps.closePools = func(p *sqlite.Pools) error {
+		poolsClosed.Store(true)
+		return p.Close()
+	}
 
 	deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
 		close(inNewDispatcher)
@@ -678,9 +684,12 @@ func TestRunProductionHookTimeoutSkipsTaskTrackerAndSQLiteClose(t *testing.T) {
 		t.Fatal("timed out waiting for orderedShutdown hook timeout")
 	}
 
-	// TaskTracker must NOT have been closed while the OnAuthenticated hook was active.
+	// TaskTracker and SQLite pools must NOT have been closed while the OnAuthenticated hook was active.
 	if trackerClosed.Load() {
 		t.Fatal("TaskTracker.Close must not run while in-flight OnAuthenticated hook is still active")
+	}
+	if poolsClosed.Load() {
+		t.Fatal("SQLite pools.Close must not run while in-flight OnAuthenticated hook is still active")
 	}
 
 	// Release the late hook and verify it cleans up its unpublished Dispatcher.

@@ -58,6 +58,7 @@ type productionDeps struct {
 	newRunner          func(cfg tgadapter.RunnerConfig) (managedRunner, error)
 	newDispatcher      func(cfg runtime.DispatcherConfig) (managedDispatcher, error)
 	wrapTracker        func(managedTracker) managedTracker
+	closePools         func(*sqlite.Pools) error
 	onClassAHandler    func(userID int64) runtime.TGResponderAPI
 }
 
@@ -283,11 +284,18 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 
 	// Ensure partial startup failures close already-initialized resources safely.
 	cleanupPools := true
+	syncLoggerOnEarlyExit := true
 	defer func() {
 		if cleanupPools {
-			_ = pools.Close()
+			if deps.closePools != nil {
+				_ = deps.closePools(pools)
+			} else {
+				_ = pools.Close()
+			}
 		}
-		_ = logger.Sync()
+		if syncLoggerOnEarlyExit {
+			_ = logger.Sync()
+		}
 	}()
 
 	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase3()); err != nil {
@@ -405,9 +413,10 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 		signaled = true
 	}
 
-	// Ownership of tracker and pools shutdown passes to orderedShutdown below.
+	// Ownership of tracker, pools, and logger sync passes to orderedShutdown below.
 	closeTrackerOnEarlyExit = false
 	cleanupPools = false
+	syncLoggerOnEarlyExit = false
 
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), tgCfg.ShutdownTimeout)
 	defer cancelShut()
@@ -429,6 +438,7 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 			comp.takeDispatcherForShutdown,
 			mTracker,
 			pools,
+			deps.closePools,
 			logger,
 			signaled,
 		)
@@ -475,6 +485,7 @@ func orderedShutdown(
 	getDispatcher func() managedDispatcher,
 	tracker managedTracker,
 	pools *sqlite.Pools,
+	closePools func(*sqlite.Pools) error,
 	logger *zap.Logger,
 	signaled bool,
 ) error {
@@ -532,9 +543,9 @@ func orderedShutdown(
 		}
 	}
 
-	// 6. Close TaskTracker only if in-flight hooks are no longer active.
+	// 6. Close TaskTracker only if in-flight hooks and Dispatcher have both stopped.
 	if tracker != nil {
-		if hooksJoined {
+		if hooksJoined && dispJoined {
 			if err := tracker.Close(shutCtx); err != nil {
 				trackerJoined = false
 				unfinished := tracker.Snapshot()
@@ -549,7 +560,10 @@ func orderedShutdown(
 		} else {
 			trackerJoined = false
 			if logger != nil {
-				logger.Warn("skipping task tracker close while in-flight OnAuthenticated hook is still active")
+				logger.Warn("skipping task tracker close while dependent components are still active",
+					zap.Bool("hooks_joined", hooksJoined),
+					zap.Bool("dispatcher_joined", dispJoined),
+				)
 			}
 		}
 	}
@@ -557,7 +571,11 @@ func orderedShutdown(
 	// 7. Close SQLite pools only when all users have joined.
 	if pools != nil {
 		if runnerJoined && hooksJoined && dispJoined && trackerJoined {
-			if err := pools.Close(); err != nil {
+			closeFn := closePools
+			if closeFn == nil {
+				closeFn = func(p *sqlite.Pools) error { return p.Close() }
+			}
+			if err := closeFn(pools); err != nil {
 				errs = append(errs, fmt.Errorf("close sqlite pools: %w", err))
 			}
 		} else if logger != nil {
@@ -570,7 +588,9 @@ func orderedShutdown(
 		}
 	}
 
-	// 8. Sync logger last.
+	// 8. Sync logger last. zap.Logger and observability.RingBuffer are
+	// concurrency-safe, so Sync remains safe even if a timed-out component logs
+	// before process exit.
 	if logger != nil {
 		_ = logger.Sync()
 	}
