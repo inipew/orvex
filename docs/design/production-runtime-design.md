@@ -1,8 +1,8 @@
 # ORVEX — Production Runtime Design
 
 **Stage:** Stage 2 — PRB-A (Design Only)
-**Status:** Revised for Project Owner Review (Corrective Pass)
-**Baseline:** 24df39b301eae5594ff01cf0a9fe551388bc1d43
+**Status:** Approved
+**Baseline:** 665ce25f2ebf8d2e9777cac4606422fed6480988
 **Scope:** Compose the approved Phase 0–3 foundation into a live Telegram userbot process without introducing parallel runtime, persistence, RPC, or retry engines.
 
 ## 1. Purpose and binding constraints
@@ -57,7 +57,7 @@ PRB-C MUST add one narrow, error-returning authenticated-session hook to RunnerC
 4. It returns an error. A construction or Dispatcher.Start error aborts startup and is returned by Runner.Run; it must not be swallowed.
 5. Startup-failure cleanup: if OnAuthenticated constructs and starts Dispatcher and a subsequent step (StartUpdates, prepareBootstrap, or updates.Manager.Run) fails or is cancelled, the composition owner MUST close Dispatcher before Runner.Run returns so no worker goroutines remain alive after failed startup.
 6. It must not start another Runner, client, update manager, or worker system, and must never construct a second live Dispatcher without closing any prior instance.
-7. Pinned-source verification requirement: PRB-C MUST NOT assume that gotd Client.Run invokes its callback only once across the entire process lifetime or across reconnects without inspecting the pinned gotd/td source (v0.167.0-alpha.0.0.20261130222920-0cf3869d40b1). Implementation and tests must verify the exact invocation count and reconnect semantics against that pinned revision.
+7. Pinned-source verification (`gotd/td` commit `0cf3869d40b1c085750c12d470c14c80eb664cb3`, `telegram/connect.go` and `telegram/lifecycle.go`): `Client.Run` is single-use; its callback is invoked once the primary connection is ready, is NOT re-invoked on internal `reconnectUntilClosed` transport reconnects, and returning an error from the callback stops `Run`. Consequently, `OnAuthenticated` serves cleanly as a pre-`StartUpdates` composition seam without recreating `Dispatcher` on transport reconnects, while `PRB-C` tests must still pin invocation count and failure-cleanup behavior.
 
 This hook is an additive lifecycle integration seam, not a second runtime. The existing Runner.Run behavior should remain source-compatible when the hook is nil. The exact exported signature must be finalized against the pinned gotd and current Runner API during PRB-C.
 

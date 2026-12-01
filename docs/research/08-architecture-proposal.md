@@ -113,6 +113,7 @@ flowchart TD
 
 - **Logging & Redaction:** Structured `zap` / `gotd/log` logging with runtime level control (`setlvl`) and mandatory redaction of `AuthKey`, session blobs, phone numbers, and message text in default logs.
 - **Diagnostics & Shutdown:** `ping`, `status`, `logs` commands; `SIGTERM`/`SIGINT` triggers top-level `ctx` cancellation -> `TaskTracker` drain -> `tgadapter.Runner` shutdown -> `store` close.
+  - **Supersession Note:** The early high-level shutdown summary above is superseded by the authoritative Phase 3 and `PRB-A` shutdown contract (`docs/design/phase3-runtime-design.md` and `docs/design/production-runtime-design.md`): `Runner.StopUpdates` -> cancel `runCtx` & join `Runner.Run` -> `Dispatcher.Close` -> `TaskTracker.Close` -> SQLite `pools.Close` -> `logger.Sync`.
 
 ---
 
