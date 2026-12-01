@@ -409,15 +409,7 @@ func (r *Runner) RestartUpdates(
 	}
 	r.mu.Unlock()
 
-	defer func() {
-		// RestartUpdates must never clear stopRequested; only StopUpdates clears
-		// the stop-request gate after confirming shutdown completion.
-		r.mu.Lock()
-		r.restartInProgress = false
-		r.restartDone = nil
-		r.mu.Unlock()
-		close(restartDone)
-	}()
+	defer r.finishRestart(restartDone)
 
 	if cancel != nil {
 		cancel()
@@ -444,6 +436,20 @@ func (r *Runner) RestartUpdates(
 	r.mu.Unlock()
 
 	return r.executeManagerRun(runCtx, cancel, mgr, candGen, newDone, api, userID, isBot, onStart)
+}
+
+// finishRestart closes the restartDone channel while holding r.mu before
+// publishing restartDone = nil and restartInProgress = false.
+// This guarantees no caller can observe !restartInProgress or restartDone == nil
+// while the completion channel is still open, and never clears stopRequested.
+func (r *Runner) finishRestart(restartDone chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.restartDone == restartDone && restartDone != nil {
+		close(restartDone)
+		r.restartDone = nil
+	}
+	r.restartInProgress = false
 }
 
 func (r *Runner) validateUpdatesDeps(ctx context.Context, api updates.API) error {
@@ -509,6 +515,7 @@ func (r *Runner) executeManagerRun(
 		cancel()
 		r.mu.Lock()
 		if r.activeDone == done {
+			close(done)
 			r.state = StateStopped
 			r.activeCancel = nil
 			r.activeDone = nil
@@ -518,7 +525,6 @@ func (r *Runner) executeManagerRun(
 			r.activeMgr = nil
 		}
 		r.mu.Unlock()
-		close(done)
 	}()
 
 	err := r.runMgr(runCtx, mgr, api, userID, updates.AuthOptions{

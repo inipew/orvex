@@ -1239,3 +1239,93 @@ func TestRunnerNormalStopAndRestartTimeoutTruthfulState(t *testing.T) {
 	}
 	assertSubsequentStartAndStopSucceeds(t, r, api)
 }
+
+func TestRunnerFinishRestartOrderingInvariant(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	api := tg.NewClient(tgmock.NewRequire(t))
+
+	// 1. Direct invariant check on finishRestart: restartDone MUST be closed
+	// before restartInProgress=false / restartDone=nil becomes observable, and
+	// stopRequested MUST NOT be cleared by finishRestart.
+	ch := make(chan struct{})
+	r.mu.Lock()
+	r.state = StateStopped
+	r.restartInProgress = true
+	r.restartDone = ch
+	r.stopRequested = true
+	r.mu.Unlock()
+
+	r.finishRestart(ch)
+
+	select {
+	case <-ch:
+	default:
+		t.Fatal("finishRestart must close restartDone before releasing r.mu")
+	}
+
+	r.mu.Lock()
+	inProgress := r.restartInProgress
+	donePtr := r.restartDone
+	stopReq := r.stopRequested
+	r.mu.Unlock()
+
+	if inProgress {
+		t.Fatal("restartInProgress must be false after finishRestart")
+	}
+	if donePtr != nil {
+		t.Fatal("restartDone must be nil after finishRestart")
+	}
+	if !stopReq {
+		t.Fatal("finishRestart must preserve stopRequested until StopUpdates completes")
+	}
+
+	// StartUpdates must remain rejected while stopRequested is active.
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates while stopRequested active = %v, want ErrRunnerBusy", err)
+	}
+
+	// StopUpdates fast path clears stopRequested once state == StateStopped && !restartInProgress.
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("StopUpdates = %v, want nil", err)
+	}
+	assertSubsequentStartAndStopSucceeds(t, r, api)
+
+	// 2. While restartDone is still open (restart unfinished), a StopUpdates call
+	// cannot take the fast path and multiple StopUpdates callers cannot reopen StartUpdates.
+	unfinishedCh := make(chan struct{})
+	r.mu.Lock()
+	r.state = StateStopped
+	r.restartInProgress = true
+	r.restartDone = unfinishedCh
+	r.stopRequested = false
+	r.mu.Unlock()
+
+	stop1Err := make(chan error, 1)
+	stop2Err := make(chan error, 1)
+	go func() { stop1Err <- r.StopUpdates(ctx) }()
+	go func() { stop2Err <- r.StopUpdates(ctx) }()
+
+	// Even before goroutines finish, StartUpdates is rejected because restartInProgress == true.
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates while restart unfinished = %v, want ErrRunnerBusy", err)
+	}
+
+	// Finalize the restart; both StopUpdates waiters wake up and finish cleanly.
+	r.finishRestart(unfinishedCh)
+	for idx, errCh := range []chan error{stop1Err, stop2Err} {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("stop[%d] = %v, want nil", idx, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for stop[%d]", idx)
+		}
+	}
+
+	// After both restart and StopUpdates complete, subsequent StartUpdates succeeds.
+	assertSubsequentStartAndStopSucceeds(t, r, api)
+}
