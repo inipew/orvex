@@ -90,6 +90,7 @@ type Runner struct {
 	mu                  sync.Mutex
 	state               LifecycleState
 	dispatcherAccepting bool
+	dispatcherReadyRev  uint64
 	activeGen           uint64
 	nextGen             uint64
 	activeMgr           *updates.Manager
@@ -212,7 +213,23 @@ func (r *Runner) SetDispatcherAccepting(accepting bool) {
 		return
 	}
 	r.mu.Lock()
+	r.dispatcherReadyRev++
 	r.dispatcherAccepting = accepting
+	r.mu.Unlock()
+}
+
+// SetDispatcherAcceptingRev atomically updates dispatcherAccepting only if rev
+// is strictly newer than the last applied readiness revision, rejecting stale
+// Start(true) publications that arrive after Close(false).
+func (r *Runner) SetDispatcherAcceptingRev(rev uint64, accepting bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if rev > r.dispatcherReadyRev {
+		r.dispatcherReadyRev = rev
+		r.dispatcherAccepting = accepting
+	}
 	r.mu.Unlock()
 }
 

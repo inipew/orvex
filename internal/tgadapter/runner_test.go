@@ -1673,3 +1673,88 @@ func TestRunnerDispatcherStartupGetDifferenceIntegration(t *testing.T) {
 	}
 	<-runErrCh
 }
+
+func TestRunnerDispatcherReadinessStaleRevisionRejected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	onStartDone := make(chan struct{})
+	releaseRun := make(chan struct{})
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		<-runCtx.Done()
+		<-releaseRun
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, func(_ context.Context) {
+			close(onStartDone)
+		})
+	}()
+	<-onStartDone
+
+	// Force the exact interleaving:
+	// 1. Dispatcher.Start passes revision check and enters OnReadyChange(rev=1, true), pausing before Runner update.
+	// 2. Dispatcher.Close runs and publishes OnReadyChange(rev=2, false) -> Runner.SetDispatcherAcceptingRev(2, false).
+	// 3. Dispatcher.Start resumes and delivers delayed OnReadyChange(rev=1, true) -> Runner.SetDispatcherAcceptingRev(1, true).
+	// 4. Runner.IsReady() MUST remain false (stale rev=1 rejected atomically under r.mu).
+	startEntered := make(chan struct{})
+	allowStartApply := make(chan struct{})
+	closePublished := make(chan struct{})
+
+	disp, err := runtime.NewDispatcher(runtime.DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAHandler:      func(context.Context, runtime.WorkItem) error { return nil },
+		OnReadyChange: func(rev uint64, accepting bool) {
+			if accepting {
+				close(startEntered)
+				<-allowStartApply
+				r.SetDispatcherAcceptingRev(rev, true)
+				return
+			}
+			r.SetDispatcherAcceptingRev(rev, false)
+			close(closePublished)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+
+	dispStartDone := make(chan error, 1)
+	go func() { dispStartDone <- disp.Start() }()
+	<-startEntered
+
+	dispCloseDone := make(chan error, 1)
+	go func() { dispCloseDone <- disp.Close(ctx) }()
+	<-closePublished
+
+	if r.IsReady() {
+		t.Fatal("Runner.IsReady() must be false after Close published false")
+	}
+
+	close(allowStartApply)
+	if err := <-dispStartDone; err != nil {
+		t.Fatalf("disp.Start = %v, want nil", err)
+	}
+	if err := <-dispCloseDone; err != nil {
+		t.Fatalf("disp.Close = %v, want nil", err)
+	}
+
+	if r.IsReady() {
+		t.Fatal("Runner.IsReady() must remain false when stale Start(rev=1, true) arrives after Close(rev=2, false)")
+	}
+	if disp.IsAccepting() {
+		t.Fatal("disp.IsAccepting() must be false")
+	}
+
+	close(releaseRun)
+	_ = r.StopUpdates(ctx)
+	<-startErrCh
+}

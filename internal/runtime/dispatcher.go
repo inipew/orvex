@@ -48,9 +48,11 @@ type DispatcherConfig struct {
 	ClassAAckDeadline  time.Duration
 	ClassAHandler      func(context.Context, WorkItem) error
 	Logger             *zap.Logger
-	// OnReadyChange is invoked outside Dispatcher locks on Start/Close transitions.
-	// Callbacks must not assume any Dispatcher lock is held and may re-enter Dispatcher.
-	OnReadyChange func(accepting bool)
+	// OnReadyChange is invoked outside Dispatcher locks on Start/Close transitions
+	// with a strictly monotonic transition revision. Receivers must reject
+	// publications with rev <= lastReceivedRev so stale Start(true) callbacks
+	// delayed past Close(false) cannot restore readiness.
+	OnReadyChange func(rev uint64, accepting bool)
 }
 
 // Dispatcher routes Telegram updates across bounded dual-lane shards.
@@ -105,7 +107,7 @@ func (d *Dispatcher) publishReadiness(rev uint64, accepting bool) {
 		return
 	}
 	if !accepting {
-		d.cfg.OnReadyChange(false)
+		d.cfg.OnReadyChange(rev, false)
 		return
 	}
 
@@ -119,16 +121,9 @@ func (d *Dispatcher) publishReadiness(rev uint64, accepting bool) {
 	}
 
 	// Invoke callback with NO Dispatcher mutex held (re-entrant safe).
-	d.cfg.OnReadyChange(true)
-
-	// If Close won while OnReadyChange(true) was executing, reconcile external
-	// readiness back to false so Start cannot leave external readiness true.
-	d.mu.Lock()
-	superseded := d.closed || !d.accepting || d.readyRev != rev
-	d.mu.Unlock()
-	if superseded {
-		d.cfg.OnReadyChange(false)
-	}
+	// Receiver enforces rev monotonicity so even a delayed Start(rev, true)
+	// cannot overwrite a newer Close(rev', false).
+	d.cfg.OnReadyChange(rev, true)
 }
 
 // Start spawns the fixed NumShards worker goroutines and sets DispatcherAccepting = true.

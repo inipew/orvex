@@ -573,7 +573,7 @@ func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
 		NumShards:          1,
 		ShardQueueCapacity: 4,
 		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
-		OnReadyChange: func(accepting bool) {
+		OnReadyChange: func(_ uint64, accepting bool) {
 			mu.Lock()
 			readyHistory = append(readyHistory, accepting)
 			currentReady = accepting
@@ -605,18 +605,25 @@ func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
 	// leaving external readiness == false and IsAccepting() == false.
 	startCallbackEntered := make(chan struct{})
 	releaseStartCallback := make(chan struct{})
-	var extReady atomic.Bool
+	var extMu sync.Mutex
+	var extRev uint64
+	var extReady bool
 
 	d2, err := NewDispatcher(DispatcherConfig{
 		NumShards:          1,
 		ShardQueueCapacity: 4,
 		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
-		OnReadyChange: func(accepting bool) {
+		OnReadyChange: func(rev uint64, accepting bool) {
 			if accepting {
 				close(startCallbackEntered)
 				<-releaseStartCallback
 			}
-			extReady.Store(accepting)
+			extMu.Lock()
+			if rev > extRev {
+				extRev = rev
+				extReady = accepting
+			}
+			extMu.Unlock()
 		},
 	})
 	if err != nil {
@@ -641,18 +648,30 @@ func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
 	if d2.IsAccepting() {
 		t.Fatal("d2.IsAccepting() must be false after Close")
 	}
-	if extReady.Load() {
+	extMu.Lock()
+	gotExtReady := extReady
+	extMu.Unlock()
+	if gotExtReady {
 		t.Fatal("external readiness must be false after concurrent Start/Close")
 	}
 
 	// 3. Concurrent Start/Close stress across 50 iterations.
 	for i := 0; i < 50; i++ {
-		var rState atomic.Bool
+		var rMu sync.Mutex
+		var rRev uint64
+		var rState bool
 		ds, err := NewDispatcher(DispatcherConfig{
 			NumShards:          1,
 			ShardQueueCapacity: 4,
 			ClassAHandler:      func(context.Context, WorkItem) error { return nil },
-			OnReadyChange:      func(a bool) { rState.Store(a) },
+			OnReadyChange: func(rev uint64, a bool) {
+				rMu.Lock()
+				if rev > rRev {
+					rRev = rev
+					rState = a
+				}
+				rMu.Unlock()
+			},
 		})
 		if err != nil {
 			t.Fatalf("NewDispatcher iter %d: %v", i, err)
@@ -662,8 +681,11 @@ func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
 		go func() { defer wg.Done(); _ = ds.Start() }()
 		go func() { defer wg.Done(); _ = ds.Close(context.Background()) }()
 		wg.Wait()
-		if ds.IsAccepting() || rState.Load() {
-			t.Fatalf("iter %d: expected accepting=false and extReady=false, got (%v, %v)", i, ds.IsAccepting(), rState.Load())
+		rMu.Lock()
+		gotRState := rState
+		rMu.Unlock()
+		if ds.IsAccepting() || gotRState {
+			t.Fatalf("iter %d: expected accepting=false and extReady=false, got (%v, %v)", i, ds.IsAccepting(), gotRState)
 		}
 	}
 }
@@ -672,15 +694,22 @@ func TestDispatcherReadinessReentrantCloseAndBoundedTimeout(t *testing.T) {
 	// 1. Re-entrant Close() inside OnReadyChange(true) must not deadlock, and
 	// final internal + external readiness must both be false.
 	var reentrantDisp *Dispatcher
-	var extReady atomic.Bool
+	var extMu sync.Mutex
+	var extRev uint64
+	var extReady bool
 	var closeErr error
 
 	d, err := NewDispatcher(DispatcherConfig{
 		NumShards:          1,
 		ShardQueueCapacity: 4,
 		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
-		OnReadyChange: func(accepting bool) {
-			extReady.Store(accepting)
+		OnReadyChange: func(rev uint64, accepting bool) {
+			extMu.Lock()
+			if rev > extRev {
+				extRev = rev
+				extReady = accepting
+			}
+			extMu.Unlock()
 			if accepting {
 				closeErr = reentrantDisp.Close(context.Background())
 			}
@@ -697,8 +726,11 @@ func TestDispatcherReadinessReentrantCloseAndBoundedTimeout(t *testing.T) {
 	if closeErr != nil {
 		t.Fatalf("re-entrant Close = %v, want nil", closeErr)
 	}
-	if d.IsAccepting() || extReady.Load() {
-		t.Fatalf("expected both IsAccepting and extReady false after re-entrant Close, got (%v, %v)", d.IsAccepting(), extReady.Load())
+	extMu.Lock()
+	gotExt := extReady
+	extMu.Unlock()
+	if d.IsAccepting() || gotExt {
+		t.Fatalf("expected both IsAccepting and extReady false after re-entrant Close, got (%v, %v)", d.IsAccepting(), gotExt)
 	}
 
 	// 2. Close(ctx) with bounded deadline must NOT hang on a blocked Start callback
@@ -717,7 +749,7 @@ func TestDispatcherReadinessReentrantCloseAndBoundedTimeout(t *testing.T) {
 			<-workerRelease
 			return nil
 		},
-		OnReadyChange: func(accepting bool) {
+		OnReadyChange: func(_ uint64, accepting bool) {
 			if accepting {
 				close(cbEntered)
 				<-cbRelease
