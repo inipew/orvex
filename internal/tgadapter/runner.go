@@ -79,6 +79,8 @@ type Runner struct {
 	activeCancel        context.CancelFunc
 	activeDone          chan struct{}
 	restartInProgress   bool
+	restartDone         chan struct{}
+	stopRequested       bool
 }
 
 // NewRunner validates cfg and constructs the gotd Client and initial updates.Manager
@@ -297,7 +299,7 @@ func (r *Runner) StartUpdates(
 	}
 
 	r.mu.Lock()
-	if r.state != StateStopped || r.restartInProgress {
+	if r.state != StateStopped || r.restartInProgress || r.stopRequested {
 		r.mu.Unlock()
 		return ErrRunnerBusy
 	}
@@ -309,8 +311,9 @@ func (r *Runner) StartUpdates(
 }
 
 // StopUpdates transitions an active Runner to stopping (immediately making IsReady
-// false), cancels the active updates.Manager context, and waits for Run to return
-// bounded by ctx.
+// false), cancels the active updates.Manager context, coordinates with any
+// in-flight RestartUpdates so no replacement manager starts after stop is
+// requested, and waits for Run (and any in-flight restart) to return bounded by ctx.
 func (r *Runner) StopUpdates(ctx context.Context) error {
 	if r == nil {
 		return errors.New("tgadapter: runner is nil")
@@ -320,36 +323,51 @@ func (r *Runner) StopUpdates(ctx context.Context) error {
 	}
 
 	r.mu.Lock()
-	if r.state == StateStopped {
+	if r.state == StateStopped && !r.restartInProgress {
+		r.stopRequested = false
 		r.mu.Unlock()
 		return nil
 	}
+	r.stopRequested = true
 	if r.state == StateStarting || r.state == StateInitialized {
 		r.state = StateStopping
 	}
 	cancel := r.activeCancel
 	done := r.activeDone
+	restartDone := r.restartDone
 	r.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if done == nil {
-		return nil
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
+		}
+	}
+	if restartDone != nil {
+		select {
+		case <-restartDone:
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
+		}
 	}
 
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
+	r.mu.Lock()
+	if r.state == StateStopped && !r.restartInProgress {
+		r.stopRequested = false
 	}
+	r.mu.Unlock()
+	return nil
 }
 
 // RestartUpdates stops and joins any active updates.Manager, constructs a fresh
 // updates.Manager using the Runner's persistent UpdateStorage, PeersManager,
 // UpdateHandler, and MaxChannelDiffs, and runs it with BeforeRunDrop,
-// StopOnApplyError: true, and Forget: false.
+// StopOnApplyError: true, and Forget: false. Overlapping RestartUpdates calls
+// are rejected with ErrRunnerBusy for the entire duration of the restart.
 func (r *Runner) RestartUpdates(
 	ctx context.Context,
 	api updates.API,
@@ -362,11 +380,13 @@ func (r *Runner) RestartUpdates(
 	}
 
 	r.mu.Lock()
-	if r.restartInProgress {
+	if r.restartInProgress || r.stopRequested {
 		r.mu.Unlock()
 		return ErrRunnerBusy
 	}
 	r.restartInProgress = true
+	restartDone := make(chan struct{})
+	r.restartDone = restartDone
 
 	var cancel context.CancelFunc
 	var done chan struct{}
@@ -379,11 +399,16 @@ func (r *Runner) RestartUpdates(
 	}
 	r.mu.Unlock()
 
-	cleanupRestartFlag := func() {
+	defer func() {
 		r.mu.Lock()
 		r.restartInProgress = false
+		r.restartDone = nil
+		if r.state == StateStopped {
+			r.stopRequested = false
+		}
 		r.mu.Unlock()
-	}
+		close(restartDone)
+	}()
 
 	if cancel != nil {
 		cancel()
@@ -392,20 +417,21 @@ func (r *Runner) RestartUpdates(
 		select {
 		case <-done:
 		case <-ctx.Done():
-			cleanupRestartFlag()
 			return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
 		}
 	}
 
 	r.mu.Lock()
+	if r.stopRequested {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: stop requested during restart", ErrRunnerBusy)
+	}
 	if r.state != StateStopped {
 		r.mu.Unlock()
-		cleanupRestartFlag()
 		return ErrRunnerBusy
 	}
 	mgr := r.prepareCandidateManagerLocked()
 	runCtx, cancel, candGen, newDone := r.enterStartingLocked(ctx)
-	r.restartInProgress = false
 	r.mu.Unlock()
 
 	return r.executeManagerRun(runCtx, cancel, mgr, candGen, newDone, api, userID, isBot, onStart)

@@ -439,12 +439,14 @@ func TestRunnerStopReadinessAndConcurrentCalls(t *testing.T) {
 	r.SetDispatcherAccepting(true)
 
 	onStartDone := make(chan struct{})
+	stoppingObserved := make(chan struct{})
 	releaseRun := make(chan struct{})
 	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
 		if opt.OnStart != nil {
 			opt.OnStart(runCtx)
 		}
 		<-runCtx.Done()
+		close(stoppingObserved)
 		// Stay in Run until test inspects StateStopping & IsReady()==false.
 		<-releaseRun
 		return runCtx.Err()
@@ -469,9 +471,14 @@ func TestRunnerStopReadinessAndConcurrentCalls(t *testing.T) {
 	go func() { stopErr1 <- r.StopUpdates(ctx) }()
 	go func() { stopErr2 <- r.StopUpdates(ctx) }()
 
-	// Wait until StopUpdates has transitioned state to StateStopping.
-	for r.State() != StateStopping {
-		// Yield without sleeping.
+	// Wait deterministically via channel with deadline (no busy-spin).
+	select {
+	case <-stoppingObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopUpdates to cancel active manager")
+	}
+	if got := r.State(); got != StateStopping {
+		t.Fatalf("State() during stop = %q, want %q", got, StateStopping)
 	}
 	if r.IsReady() {
 		t.Fatal("IsReady() must become false immediately when stopping begins")
@@ -512,8 +519,11 @@ func TestRunnerRestartSerializationFreshManagerAndFailure(t *testing.T) {
 
 	var mgr1, mgr2 *updates.Manager
 	mgr1Started := make(chan struct{})
+	mgr1Stopping := make(chan struct{})
 	mgr1CanExit := make(chan struct{})
 	mgr1Exited := make(chan struct{})
+	mgr2Entered := make(chan struct{})
+	mgr2AllowOnStart := make(chan struct{})
 	mgr2Started := make(chan struct{})
 	mgr2CanExit := make(chan struct{})
 
@@ -528,6 +538,7 @@ func TestRunnerRestartSerializationFreshManagerAndFailure(t *testing.T) {
 			}
 			close(mgr1Started)
 			<-runCtx.Done()
+			close(mgr1Stopping)
 			<-mgr1CanExit
 			close(mgr1Exited)
 			return runCtx.Err()
@@ -539,6 +550,8 @@ func TestRunnerRestartSerializationFreshManagerAndFailure(t *testing.T) {
 				t.Error("replacement manager started before previous manager Run returned")
 			}
 			mgr2 = mgr
+			close(mgr2Entered)
+			<-mgr2AllowOnStart
 			if opt.OnStart != nil {
 				opt.OnStart(runCtx)
 			}
@@ -564,16 +577,38 @@ func TestRunnerRestartSerializationFreshManagerAndFailure(t *testing.T) {
 		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
 	}()
 
-	// Wait until RestartUpdates initiates stopping on mgr1, then verify a second concurrent
-	// RestartUpdates is rejected with ErrRunnerBusy.
-	for r.State() != StateStopping {
+	// Wait deterministically via channel until RestartUpdates cancels mgr1 (StateStopping).
+	select {
+	case <-mgr1Stopping:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RestartUpdates to cancel mgr1")
 	}
 	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
-		t.Fatalf("concurrent RestartUpdates = %v, want ErrRunnerBusy", err)
+		t.Fatalf("concurrent RestartUpdates while stopping old mgr = %v, want ErrRunnerBusy", err)
 	}
 
 	close(mgr1CanExit)
+	select {
+	case <-mgr2Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for replacement manager to enter StateStarting")
+	}
+
+	// Second RestartUpdates while replacement manager is in StateStarting must also be rejected!
+	if got := r.State(); got != StateStarting {
+		t.Fatalf("State() while replacement starting = %q, want %q", got, StateStarting)
+	}
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("concurrent RestartUpdates while replacement starting = %v, want ErrRunnerBusy", err)
+	}
+
+	close(mgr2AllowOnStart)
 	<-mgr2Started
+
+	// Second RestartUpdates while replacement manager is running inside RestartUpdates #1 must also be rejected!
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("concurrent RestartUpdates while replacement initialized = %v, want ErrRunnerBusy", err)
+	}
 
 	if mgr1 == nil || mgr2 == nil || mgr1 == mgr2 {
 		t.Fatalf("expected distinct manager instances across restart, mgr1=%p mgr2=%p", mgr1, mgr2)
@@ -641,21 +676,198 @@ func TestRunnerLifecycleConcurrentRaceSafety(t *testing.T) {
 
 	for i := 0; i < 5; i++ {
 		runCtx, runCancel := context.WithCancel(ctx)
+		startedCh := make(chan struct{})
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- r.StartUpdates(runCtx, api, 99, false, nil)
+			errCh <- r.StartUpdates(runCtx, api, 99, false, func(_ context.Context) {
+				close(startedCh)
+			})
 		}()
-		for r.State() == StateStopped {
-			select {
-			case <-errCh:
-				goto nextIter
-			default:
-			}
+		select {
+		case <-startedCh:
+		case err := <-errCh:
+			t.Fatalf("unexpected early StartUpdates exit: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartUpdates OnStart in race test")
 		}
-		_ = r.StopUpdates(ctx)
+		if err := r.StopUpdates(ctx); err != nil {
+			t.Fatalf("StopUpdates: %v", err)
+		}
 		<-errCh
-	nextIter:
 		runCancel()
 	}
 	<-done
+}
+
+func TestRunnerStopDuringRestartPreventsReplacementLaunch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	mgr1Started := make(chan struct{})
+	mgr1Stopping := make(chan struct{})
+	mgr1CanExit := make(chan struct{})
+	var runCount atomic.Int32
+
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if runCount.Add(1) > 1 {
+			t.Error("replacement manager must not start after StopUpdates was requested")
+			return errors.New("unexpected replacement start")
+		}
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		close(mgr1Started)
+		<-runCtx.Done()
+		close(mgr1Stopping)
+		<-mgr1CanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	select {
+	case <-mgr1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mgr1 start")
+	}
+
+	restartErrCh := make(chan error, 1)
+	go func() {
+		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
+	}()
+
+	select {
+	case <-mgr1Stopping:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RestartUpdates to begin stopping mgr1")
+	}
+
+	// Call StopUpdates concurrently while RestartUpdates is waiting for mgr1 to exit.
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.StopUpdates(ctx)
+	}()
+
+	// StopUpdates must not return while mgr1 is still exiting.
+	select {
+	case err := <-stopErrCh:
+		t.Fatalf("StopUpdates returned early while mgr1 still active: %v", err)
+	default:
+	}
+
+	close(mgr1CanExit)
+
+	select {
+	case err := <-stopErrCh:
+		if err != nil {
+			t.Fatalf("StopUpdates = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopUpdates")
+	}
+	select {
+	case err := <-restartErrCh:
+		if !errors.Is(err, ErrRunnerBusy) {
+			t.Fatalf("RestartUpdates = %v, want ErrRunnerBusy", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RestartUpdates to abort")
+	}
+	<-startErrCh
+
+	if runCount.Load() != 1 {
+		t.Fatalf("runCount = %d, want 1 (replacement must not launch)", runCount.Load())
+	}
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() = %q, want %q", got, StateStopped)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false after StopUpdates")
+	}
+	if r.UpdatesManager() != nil {
+		t.Fatal("UpdatesManager() must be nil after StopUpdates")
+	}
+}
+
+func TestRunnerStopWhileReplacementStartingBlocksUntilStopped(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	mgr1Started := make(chan struct{})
+	mgr2Entered := make(chan struct{})
+	mgr2CanExit := make(chan struct{})
+	var runCount atomic.Int32
+
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if runCount.Add(1) == 1 {
+			if opt.OnStart != nil {
+				opt.OnStart(runCtx)
+			}
+			close(mgr1Started)
+			<-runCtx.Done()
+			return runCtx.Err()
+		}
+		close(mgr2Entered)
+		<-runCtx.Done()
+		<-mgr2CanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	<-mgr1Started
+
+	restartErrCh := make(chan error, 1)
+	go func() {
+		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
+	}()
+	select {
+	case <-mgr2Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for replacement manager to enter StateStarting")
+	}
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.StopUpdates(ctx)
+	}()
+
+	// StopUpdates must NOT return while replacement manager is still running/exiting.
+	select {
+	case err := <-stopErrCh:
+		t.Fatalf("StopUpdates returned early while replacement manager still active: %v", err)
+	default:
+	}
+
+	close(mgr2CanExit)
+
+	select {
+	case err := <-stopErrCh:
+		if err != nil {
+			t.Fatalf("StopUpdates = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopUpdates")
+	}
+	<-restartErrCh
+	<-startErrCh
+
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() = %q, want %q", got, StateStopped)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false after StopUpdates")
+	}
 }
