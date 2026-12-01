@@ -104,17 +104,17 @@
 #### Internal Execution Order
 1. `TaskTracker` (`MaxConcurrentTasks`, single `mu` guarding `closing`, `active`, capacity, and `wg.Add(1)`, cooperative `Close(ctx)`).
 2. Complete the previously declared `Responder.AutoDelete` implementation using `TaskTracker`; do not introduce an alternate timer/goroutine manager.
-3. `appstore` schema
-4. `appstore` typed
-5. `plugins.Registry`
-6. Startup hydration
-7. Serialized persist-plus-publish
+3. `appstore` schema in `migrations.Phase2()` (`plugins`, `sudo_users`, `sudo_commands`, `disabled_chats`, `plugin_config`).
+4. `appstore` typed SQLite repository (`pools.Writer` / `pools.Reader`).
+5. `plugins.Registry` compile-time registration with `ErrDuplicateCommand` rejection.
+6. Startup hydration from `appstore` before `DispatcherAccepting = true`.
+7. Serialized persist-plus-publish mutations (`Registry.mutationMu` + `revision`) for `EnablePlugin`, `DisablePlugin`, and `SetPluginConfig`.
 
 #### Boundaries & Gate
-- **Scope Files:** `internal/runtime/tasktracker.go`, `internal/store/migrations/`, `internal/store/appstore/`, `internal/plugins/registry.go`.
+- **Scope Files:** `internal/runtime/tasktracker.go`, `internal/runtime/responder.go` (AutoDelete integration only), `internal/store/migrations/`, `internal/store/appstore/`, `internal/plugins/registry.go`.
 - **Non-Goals:** No runtime/dynamic plugin loading; no Phase 3 builtin plugins.
 - **Required Tests:** Design Matrix Tests #23, #24, and the `AutoDelete` portion of #31, plus `TaskTracker` entry cleanup on completion and `appstore` migration upgrade from `migrations.Phase1()`.
-- **Failure Scenarios:** `TaskTracker.Go()` racing `Close()`; task capacity exhaustion; duplicate plugin command registration; simulated SQLite failure during `EnablePlugin` leaving `Registry` unchanged; concurrent `EnablePlugin`/`DisablePlugin` calls.
+- **Failure Scenarios:** `TaskTracker.Go()` racing `Close()`; task capacity exhaustion; `AutoDelete` scheduling rejected during shutdown or at task capacity; duplicate plugin command registration; simulated SQLite failure during `EnablePlugin` leaving `Registry` unchanged; concurrent `EnablePlugin`/`DisablePlugin` calls.
 - **Exit Gate:** `go vet ./...` and `go test -race -count=1 ./...` pass; `Responder.AutoDelete` uses only `TaskTracker`; zero DDL outside `internal/store/migrations`.
 
 ---
