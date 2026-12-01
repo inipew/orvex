@@ -748,7 +748,14 @@ func TestRunnerStopDuringRestartPreventsReplacementLaunch(t *testing.T) {
 		t.Fatal("timed out waiting for RestartUpdates to begin stopping mgr1")
 	}
 
-	// Call StopUpdates concurrently while RestartUpdates is waiting for mgr1 to exit.
+	// Deterministically register the stop request before unblocking mgr1 (no scheduler timing race).
+	expiredCtx, expiredCancel := context.WithCancel(ctx)
+	expiredCancel()
+	if err := r.StopUpdates(expiredCtx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("initial StopUpdates(expiredCtx) = %v, want ErrShutdownTimeout", err)
+	}
+
+	// Call blocking StopUpdates concurrently while RestartUpdates is waiting for mgr1 to exit.
 	stopErrCh := make(chan error, 1)
 	go func() {
 		stopErrCh <- r.StopUpdates(ctx)
@@ -870,4 +877,365 @@ func TestRunnerStopWhileReplacementStartingBlocksUntilStopped(t *testing.T) {
 	if r.IsReady() {
 		t.Fatal("IsReady() must be false after StopUpdates")
 	}
+}
+
+func TestRunnerStopDuringRestartFromStoppedRunner(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	mgrEntered := make(chan struct{})
+	mgrCanExit := make(chan struct{})
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, _ updates.AuthOptions) error {
+		close(mgrEntered)
+		<-runCtx.Done()
+		<-mgrCanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	restartErrCh := make(chan error, 1)
+	go func() {
+		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
+	}()
+
+	select {
+	case <-mgrEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for restart from stopped to enter StateStarting")
+	}
+
+	// StartUpdates and RestartUpdates during active restart must both be rejected.
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates during restart = %v, want ErrRunnerBusy", err)
+	}
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("RestartUpdates during restart = %v, want ErrRunnerBusy", err)
+	}
+
+	stopErrCh := make(chan error, 1)
+	go func() {
+		stopErrCh <- r.StopUpdates(ctx)
+	}()
+
+	close(mgrCanExit)
+	select {
+	case err := <-stopErrCh:
+		if err != nil {
+			t.Fatalf("StopUpdates = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopUpdates")
+	}
+	<-restartErrCh
+
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() = %q, want %q", got, StateStopped)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false after StopUpdates")
+	}
+}
+
+func TestRunnerConcurrentStopsDuringRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	mgr1Started := make(chan struct{})
+	mgr1Stopping := make(chan struct{})
+	mgr1CanExit := make(chan struct{})
+	var runCount atomic.Int32
+
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if runCount.Add(1) > 1 {
+			t.Error("replacement manager must not launch when concurrent stops arrive")
+			return errors.New("unexpected replacement")
+		}
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		close(mgr1Started)
+		<-runCtx.Done()
+		close(mgr1Stopping)
+		<-mgr1CanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	<-mgr1Started
+
+	restartErrCh := make(chan error, 1)
+	go func() {
+		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
+	}()
+	select {
+	case <-mgr1Stopping:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mgr1Stopping")
+	}
+
+	// Deterministically register the stop request before launching concurrent StopUpdates waiters.
+	expiredCtx, expiredCancel := context.WithCancel(ctx)
+	expiredCancel()
+	if err := r.StopUpdates(expiredCtx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("initial StopUpdates(expiredCtx) = %v, want ErrShutdownTimeout", err)
+	}
+
+	stopErr1 := make(chan error, 1)
+	stopErr2 := make(chan error, 1)
+	go func() { stopErr1 <- r.StopUpdates(ctx) }()
+	go func() { stopErr2 <- r.StopUpdates(ctx) }()
+
+	// Pending StartUpdates and RestartUpdates must be rejected while stop is pending.
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates while stop pending = %v, want ErrRunnerBusy", err)
+	}
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("RestartUpdates while stop pending = %v, want ErrRunnerBusy", err)
+	}
+
+	close(mgr1CanExit)
+	for idx, ch := range []chan error{stopErr1, stopErr2} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("stopErr[%d] = %v, want nil", idx, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for stopErr[%d]", idx)
+		}
+	}
+	<-restartErrCh
+	<-startErrCh
+
+	if runCount.Load() != 1 {
+		t.Fatalf("runCount = %d, want 1", runCount.Load())
+	}
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() = %q, want %q", got, StateStopped)
+	}
+}
+
+func TestRunnerStopTimeoutAndRetryPreservesStopGate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	mgrStarted := make(chan struct{})
+	mgrCanExit := make(chan struct{})
+
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		close(mgrStarted)
+		<-runCtx.Done()
+		<-mgrCanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	<-mgrStarted
+
+	// 1. StopUpdates times out while active manager is still blocked.
+	expiredCtx, expiredCancel := context.WithCancel(ctx)
+	expiredCancel()
+	if err := r.StopUpdates(expiredCtx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("StopUpdates timeout = %v, want ErrShutdownTimeout", err)
+	}
+
+	// Stop-request gate must remain active: StartUpdates & RestartUpdates rejected.
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates after stop timeout = %v, want ErrRunnerBusy", err)
+	}
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("RestartUpdates after stop timeout = %v, want ErrRunnerBusy", err)
+	}
+
+	// Unblock active manager; stop-request gate must STILL block new starts until StopUpdates retries.
+	close(mgrCanExit)
+	<-startErrCh
+
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates before StopUpdates retry = %v, want ErrRunnerBusy", err)
+	}
+
+	// Retry StopUpdates succeeds and clears the gate.
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("StopUpdates retry = %v, want nil", err)
+	}
+
+	// Subsequent StartUpdates now succeeds.
+	assertSubsequentStartAndStopSucceeds(t, r, api)
+}
+
+func assertSubsequentStartAndStopSucceeds(t *testing.T, r *Runner, api updates.API) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	started2 := make(chan struct{})
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		close(started2)
+		<-runCtx.Done()
+		return runCtx.Err()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	select {
+	case <-started2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subsequent StartUpdates after StopUpdates")
+	}
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("subsequent StopUpdates = %v, want nil", err)
+	}
+	<-errCh
+}
+
+func TestRunnerStopTimeoutWaitingForRestartAndGatePersistence(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	mgr1Started := make(chan struct{})
+	mgr1Stopping := make(chan struct{})
+	mgr1CanExit := make(chan struct{})
+	var runCount atomic.Int32
+
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if runCount.Add(1) > 1 {
+			t.Error("replacement manager must not launch after StopUpdates")
+			return errors.New("unexpected replacement")
+		}
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		close(mgr1Started)
+		<-runCtx.Done()
+		close(mgr1Stopping)
+		<-mgr1CanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	<-mgr1Started
+
+	restartErrCh := make(chan error, 1)
+	go func() {
+		restartErrCh <- r.RestartUpdates(ctx, api, 1, false, nil)
+	}()
+	select {
+	case <-mgr1Stopping:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mgr1Stopping")
+	}
+
+	// StopUpdates times out while waiting for active manager/restart.
+	expiredCtx, expiredCancel := context.WithCancel(ctx)
+	expiredCancel()
+	if err := r.StopUpdates(expiredCtx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("StopUpdates timeout during restart = %v, want ErrShutdownTimeout", err)
+	}
+
+	// Allow mgr1 and RestartUpdates to finish cleanup.
+	close(mgr1CanExit)
+	<-startErrCh
+	select {
+	case err := <-restartErrCh:
+		if !errors.Is(err, ErrRunnerBusy) {
+			t.Fatalf("RestartUpdates = %v, want ErrRunnerBusy", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RestartUpdates exit")
+	}
+
+	// CRITICAL regression check: RestartUpdates cleanup MUST NOT clear stopRequested!
+	// Before this fix, RestartUpdates cleared stopRequested before closing restartDone.
+	if err := r.StartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("StartUpdates after restart cleanup without StopUpdates completion = %v, want ErrRunnerBusy", err)
+	}
+	if err := r.RestartUpdates(ctx, api, 1, false, nil); !errors.Is(err, ErrRunnerBusy) {
+		t.Fatalf("RestartUpdates after restart cleanup without StopUpdates completion = %v, want ErrRunnerBusy", err)
+	}
+
+	// Completing StopUpdates clears the stop-request gate and allows subsequent StartUpdates.
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("StopUpdates retry = %v, want nil", err)
+	}
+	assertSubsequentStartAndStopSucceeds(t, r, api)
+}
+
+func TestRunnerNormalStopAndRestartTimeoutTruthfulState(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, _ := newTestRunnerForLifecycle(t, nil)
+	r.SetDispatcherAccepting(true)
+
+	mgrStarted := make(chan struct{})
+	mgrCanExit := make(chan struct{})
+	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+		if opt.OnStart != nil {
+			opt.OnStart(runCtx)
+		}
+		close(mgrStarted)
+		<-runCtx.Done()
+		<-mgrCanExit
+		return runCtx.Err()
+	}
+
+	api := tg.NewClient(tgmock.NewRequire(t))
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- r.StartUpdates(ctx, api, 1, false, nil)
+	}()
+	<-mgrStarted
+
+	// RestartUpdates during active start/initialized that times out waiting for old manager.
+	shortCtx, shortCancel := context.WithCancel(ctx)
+	shortCancel()
+	if err := r.RestartUpdates(shortCtx, api, 1, false, nil); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("RestartUpdates timeout = %v, want ErrShutdownTimeout", err)
+	}
+	// Runner must be StateStopping and non-ready while old manager is still exiting.
+	if got := r.State(); got != StateStopping {
+		t.Fatalf("State() after RestartUpdates timeout = %q, want %q", got, StateStopping)
+	}
+	if r.IsReady() {
+		t.Fatal("IsReady() must be false after RestartUpdates timeout")
+	}
+
+	close(mgrCanExit)
+	<-startErrCh
+
+	if got := r.State(); got != StateStopped {
+		t.Fatalf("State() after old manager exit = %q, want %q", got, StateStopped)
+	}
+	// Normal stop on stopped runner permits subsequent start.
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("StopUpdates = %v, want nil", err)
+	}
+	assertSubsequentStartAndStopSucceeds(t, r, api)
 }

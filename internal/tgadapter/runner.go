@@ -322,6 +322,14 @@ func (r *Runner) StopUpdates(ctx context.Context) error {
 		return errors.New("tgadapter: ctx must not be nil")
 	}
 
+	// Linearization & channel-ownership invariants:
+	// - activeDone is created by enterStartingLocked and closed exactly once by
+	//   executeManagerRun's defer after clearing activeCancel/activeDone/activeMgr.
+	// - restartDone is created by RestartUpdates and closed exactly once by
+	//   RestartUpdates's defer after clearing restartInProgress/restartDone.
+	// - stopRequested is set only by StopUpdates and cleared ONLY by a
+	//   successfully completed StopUpdates after observing state == StateStopped
+	//   and !restartInProgress. RestartUpdates never clears stopRequested.
 	r.mu.Lock()
 	if r.state == StateStopped && !r.restartInProgress {
 		r.stopRequested = false
@@ -356,6 +364,8 @@ func (r *Runner) StopUpdates(ctx context.Context) error {
 	}
 
 	r.mu.Lock()
+	// Clear stopRequested only after both active manager and any in-flight
+	// restart have completed. If another stop or operation raced, do not clear.
 	if r.state == StateStopped && !r.restartInProgress {
 		r.stopRequested = false
 	}
@@ -400,12 +410,11 @@ func (r *Runner) RestartUpdates(
 	r.mu.Unlock()
 
 	defer func() {
+		// RestartUpdates must never clear stopRequested; only StopUpdates clears
+		// the stop-request gate after confirming shutdown completion.
 		r.mu.Lock()
 		r.restartInProgress = false
 		r.restartDone = nil
-		if r.state == StateStopped {
-			r.stopRequested = false
-		}
 		r.mu.Unlock()
 		close(restartDone)
 	}()
@@ -499,9 +508,11 @@ func (r *Runner) executeManagerRun(
 	defer func() {
 		cancel()
 		r.mu.Lock()
-		r.state = StateStopped
-		r.activeCancel = nil
-		r.activeDone = nil
+		if r.activeDone == done {
+			r.state = StateStopped
+			r.activeCancel = nil
+			r.activeDone = nil
+		}
 		// Never retain a stopped manager as active after Run exits.
 		if r.activeMgr == mgr {
 			r.activeMgr = nil
@@ -515,7 +526,7 @@ func (r *Runner) executeManagerRun(
 		Forget: false,
 		OnStart: func(cbCtx context.Context) {
 			r.mu.Lock()
-			if r.state == StateStarting && r.nextGen == candGen {
+			if r.state == StateStarting && r.nextGen == candGen && !r.stopRequested {
 				r.activeMgr = mgr
 				r.activeGen = candGen
 				r.state = StateInitialized
