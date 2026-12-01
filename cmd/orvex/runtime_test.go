@@ -14,6 +14,7 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/peers"
+	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 
 	"github.com/inipew/orvex/internal/config"
@@ -21,6 +22,7 @@ import (
 	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/sessionstore"
 	"github.com/inipew/orvex/internal/store/sqlite"
+	"github.com/inipew/orvex/internal/store/updatestore"
 	"github.com/inipew/orvex/internal/tgadapter"
 )
 
@@ -872,6 +874,209 @@ func TestRunProductionAuthDispatcherFailureAndPreCallbackShutdown(t *testing.T) 
 		}
 		if dispCalled {
 			t.Fatal("newDispatcher must not be called after shutdown gate is closed")
+		}
+	})
+}
+
+func TestRunProductionCheckpointPreservedAcrossRestart(t *testing.T) {
+	deps, dbPath := makeTestDeps(t, 2*time.Second)
+	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+
+	const selfID int64 = 707
+	const channelID int64 = 9001
+
+	// Boot 1: Fresh DB -> commit initial baseline, advance state & channel pts, then shut down.
+	boot1Ready := make(chan struct{})
+	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+		realRunner, err := tgadapter.NewRunner(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &fakeManagedRunner{
+			cfg: cfg,
+			stopFn: func(ctx context.Context) error {
+				return realRunner.StopUpdates(ctx)
+			},
+			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				if err := rCfg.OnAuthenticated(runCtx, selfID, false); err != nil {
+					return err
+				}
+				ass, err := rCfg.UpdateStorage.InspectBootstrapState(runCtx, selfID)
+				if err != nil {
+					return err
+				}
+				if ass.Status != updatestore.BootstrapFresh {
+					return errors.New("expected BootstrapFresh on boot 1")
+				}
+				initial := updates.State{Pts: 100, Qts: 5, Date: 1000, Seq: 2}
+				if err := rCfg.UpdateStorage.CommitInitialBaseline(runCtx, selfID, initial, 1000); err != nil {
+					return err
+				}
+				if err := rCfg.UpdateStorage.SetState(runCtx, selfID, updates.State{Pts: 142, Qts: 9, Date: 1050, Seq: 3}); err != nil {
+					return err
+				}
+				if err := rCfg.UpdateStorage.SetChannelPts(runCtx, selfID, channelID, 77); err != nil {
+					return err
+				}
+				close(boot1Ready)
+				<-runCtx.Done()
+				return runCtx.Err()
+			},
+		}, nil
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- runProductionWithDeps(ctx1, deps) }()
+	<-boot1Ready
+	cancel1()
+	if err := <-done1; err != nil {
+		t.Fatalf("boot 1 shutdown = %v, want nil", err)
+	}
+
+	// Boot 2: Restart on the exact same dbPath -> BootstrapExisting with persisted pts/qts/date/seq/channel_pts.
+	var gotPts, gotQts, gotDate, gotSeq, gotChPts int
+	var gotChFound bool
+	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+		realRunner, err := tgadapter.NewRunner(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &fakeManagedRunner{
+			cfg: cfg,
+			stopFn: func(ctx context.Context) error {
+				return realRunner.StopUpdates(ctx)
+			},
+			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				if err := rCfg.OnAuthenticated(runCtx, selfID, false); err != nil {
+					return err
+				}
+				ass, err := rCfg.UpdateStorage.InspectBootstrapState(runCtx, selfID)
+				if err != nil {
+					return err
+				}
+				if ass.Status != updatestore.BootstrapExisting {
+					return errors.New("expected BootstrapExisting on boot 2")
+				}
+				gotPts, gotQts, gotDate, gotSeq = ass.State.Pts, ass.State.Qts, ass.State.Date, ass.State.Seq
+				gotChPts, gotChFound, err = rCfg.UpdateStorage.GetChannelPts(runCtx, selfID, channelID)
+				return err
+			},
+		}, nil
+	}
+
+	if err := runProductionWithDeps(context.Background(), deps); err != nil {
+		t.Fatalf("boot 2 = %v, want nil", err)
+	}
+	if gotPts != 142 || gotQts != 9 || gotDate != 1050 || gotSeq != 3 {
+		t.Fatalf("boot 2 state = (pts=%d qts=%d date=%d seq=%d), want (142, 9, 1050, 3) on %s",
+			gotPts, gotQts, gotDate, gotSeq, dbPath)
+	}
+	if !gotChFound || gotChPts != 77 {
+		t.Fatalf("boot 2 channel_pts = (%d, %v), want (77, true)", gotChPts, gotChFound)
+	}
+}
+
+func TestRunProductionTerminalErrorsNoRetryLoop(t *testing.T) {
+	t.Run("invalid telegram config fails before Runner", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		origLoadTG := deps.loadTelegramConfig
+		deps.loadTelegramConfig = func() (config.TelegramConfig, error) {
+			c, _ := origLoadTG()
+			c.APIID = 0
+			return c, c.Validate()
+		}
+		var attempts atomic.Int32
+		deps.newRunner = func(tgadapter.RunnerConfig) (managedRunner, error) {
+			attempts.Add(1)
+			return nil, errors.New("unexpected")
+		}
+		if err := runProductionWithDeps(context.Background(), deps); err == nil {
+			t.Fatal("expected config error")
+		}
+		if attempts.Load() != 0 {
+			t.Fatalf("Runner attempts = %d, want 0", attempts.Load())
+		}
+	})
+
+	t.Run("missing session key fails before Runner", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		deps.newSessionStore = func(string) (*sessionstore.FileStore, error) {
+			return nil, sessionstore.ErrSessionKeyMissing
+		}
+		var attempts atomic.Int32
+		deps.newRunner = func(tgadapter.RunnerConfig) (managedRunner, error) {
+			attempts.Add(1)
+			return nil, errors.New("unexpected")
+		}
+		err := runProductionWithDeps(context.Background(), deps)
+		if !errors.Is(err, sessionstore.ErrSessionKeyMissing) {
+			t.Fatalf("err = %v, want ErrSessionKeyMissing", err)
+		}
+		if attempts.Load() != 0 {
+			t.Fatalf("Runner attempts = %d, want 0", attempts.Load())
+		}
+	})
+
+	t.Run("incomplete bootstrap fails closed without retry", func(t *testing.T) {
+		deps, dbPath := makeTestDeps(t, time.Second)
+		// Seed incomplete bootstrap marker (init_completed = 0).
+		pools, err := sqlite.OpenPools(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("OpenPools: %v", err)
+		}
+		if _, err := sqlite.Migrate(context.Background(), pools.Writer, migrations.Phase3()); err != nil {
+			t.Fatalf("Migrate: %v", err)
+		}
+		if _, err := pools.Writer.Exec(`INSERT INTO update_bootstrap_state (user_id, init_completed, initialized_at) VALUES (55, 0, 1000)`); err != nil {
+			t.Fatalf("seed incomplete bootstrap: %v", err)
+		}
+		_ = pools.Close()
+
+		var attempts atomic.Int32
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+					attempts.Add(1)
+					_, err := rCfg.UpdateStorage.InspectBootstrapState(runCtx, 55)
+					return err
+				},
+			}, nil
+		}
+
+		err = runProductionWithDeps(context.Background(), deps)
+		if !errors.Is(err, updatestore.ErrIncompleteBootstrap) {
+			t.Fatalf("err = %v, want ErrIncompleteBootstrap", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("Runner attempts = %d, want 1 (no retry loop)", attempts.Load())
+		}
+	})
+
+	t.Run("non-interactive unauthorized and fatal apply errors exit without retry", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		fatalErr := errors.New("updates manager apply failed")
+		var attempts atomic.Int32
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			if cfg.Authenticator != nil {
+				t.Fatal("expected nil Authenticator when AuthNonInteractive=true")
+			}
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(context.Context, tgadapter.RunnerConfig) error {
+					attempts.Add(1)
+					return fatalErr
+				},
+			}, nil
+		}
+
+		err := runProductionWithDeps(context.Background(), deps)
+		if !errors.Is(err, fatalErr) {
+			t.Fatalf("err = %v, want %v", err, fatalErr)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("Runner attempts = %d, want 1 (no restart supervisor)", attempts.Load())
 		}
 	})
 }
