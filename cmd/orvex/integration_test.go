@@ -21,6 +21,7 @@ import (
 
 	"github.com/inipew/orvex/internal/observability"
 	"github.com/inipew/orvex/internal/plugins"
+	"github.com/inipew/orvex/internal/plugins/builtin"
 	"github.com/inipew/orvex/internal/runtime"
 	"github.com/inipew/orvex/internal/store/appstore"
 	"github.com/inipew/orvex/internal/store/migrations"
@@ -267,6 +268,27 @@ func TestPhase2EndToEndPipelineAndAutoDelete(t *testing.T) {
 		t.Fatalf("Hydrate: %v", err)
 	}
 
+	classAHandler, err := builtin.NewClassAHandler(builtin.ClassAOrchestratorConfig{
+		SelfID:      selfID,
+		Prefixes:    []string{"."},
+		Registry:    stack.registry,
+		API:         api,
+		TaskTracker: stack.tracker,
+		Logger:      stack.logger,
+		ResolvePeer: func(rCtx context.Context, w runtime.WorkItem) (tg.InputPeerClass, error) {
+			if w.Peer.Kind == runtime.PeerUser {
+				v, found, fErr := stack.peerStore.Find(rCtx, peers.Key{Prefix: "users_", ID: w.Peer.ID})
+				if fErr == nil && found {
+					return &tg.InputPeerUser{UserID: w.Peer.ID, AccessHash: v.AccessHash}, nil
+				}
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
 	var runner *tgadapter.Runner
 	disp, err := runtime.NewDispatcher(runtime.DispatcherConfig{
 		NumShards:          4,
@@ -278,51 +300,7 @@ func TestPhase2EndToEndPipelineAndAutoDelete(t *testing.T) {
 				runner.SetDispatcherAcceptingRev(rev, accepting)
 			}
 		},
-		ClassAHandler: func(hCtx context.Context, w runtime.WorkItem) error {
-			upd, ok := w.Update.(*tg.UpdateNewMessage)
-			if !ok {
-				return nil
-			}
-			msg, ok := upd.Message.(*tg.Message)
-			if !ok {
-				return nil
-			}
-			res, ok := stack.registry.LookupCommand("echo")
-			if !ok {
-				return nil
-			}
-			parsed, err := runtime.ParseCommand(msg.Message, []string{"."}, res.Command.Flags)
-			if err != nil {
-				return err
-			}
-			resp, err := runtime.NewTGResponder(runtime.TGResponderConfig{
-				API:          api,
-				InputPeer:    &tg.InputPeerUser{UserID: senderID, AccessHash: 1},
-				Peer:         w.Peer,
-				TriggerMsgID: msg.ID,
-				IsOutgoing:   msg.Out,
-				TaskTracker:  stack.tracker,
-			})
-			if err != nil {
-				return err
-			}
-			return stack.registry.ExecuteCommand(&runtime.CommandContext{
-				Ctx:        hCtx,
-				SelfID:     selfID,
-				Peer:       w.Peer,
-				SenderID:   senderID,
-				MessageID:  msg.ID,
-				IsOutgoing: msg.Out,
-				Command:    parsed.Command,
-				Prefix:     parsed.Prefix,
-				Args:       parsed.Args,
-				Flags:      parsed.Flags,
-				RawText:    msg.Message,
-				Entities:   w.Entities,
-				Responder:  resp,
-				Logger:     stack.logger,
-			})
-		},
+		ClassAHandler: classAHandler,
 	})
 	if err != nil {
 		t.Fatalf("NewDispatcher: %v", err)
@@ -610,5 +588,94 @@ func TestPhase2FailureMatrixAndObservabilityRedaction(t *testing.T) {
 	_ = stack.logger.Sync()
 	if !strings.Contains(stack.logBuf.String(), "background task failed") {
 		t.Fatalf("expected TaskTracker failure log in stack.logBuf, got: %s", stack.logBuf.String())
+	}
+}
+
+func TestPhase3PingDispatchTimestampIntegration(t *testing.T) {
+	ctx := context.Background()
+	stack := newPhase2TestStack(t)
+	const selfID int64 = 1000
+
+	diagDef, err := builtin.NewDiagnosticsPlugin(builtin.DiagnosticsConfig{
+		TaskTracker: stack.tracker,
+	})
+	if err != nil {
+		t.Fatalf("NewDiagnosticsPlugin: %v", err)
+	}
+	if err := stack.registry.Register(diagDef); err != nil {
+		t.Fatalf("Register diagnostics: %v", err)
+	}
+	if err := stack.registry.Hydrate(ctx); err != nil {
+		t.Fatalf("Hydrate: %v", err)
+	}
+
+	mock := tgmock.NewRequire(t)
+	var pingReply string
+	mock.ExpectFunc(func(b bin.Encoder) {
+		req, ok := b.(*tg.MessagesEditMessageRequest)
+		if !ok {
+			t.Fatalf("expected MessagesEditMessageRequest, got %T", b)
+		}
+		pingReply = req.Message
+	}).ThenResult(&tg.Updates{})
+	api := tg.NewClient(mock)
+
+	classAHandler, err := builtin.NewClassAHandler(builtin.ClassAOrchestratorConfig{
+		SelfID:      selfID,
+		Prefixes:    []string{"."},
+		Registry:    stack.registry,
+		API:         api,
+		TaskTracker: stack.tracker,
+		Logger:      stack.logger,
+		ResolvePeer: func(rCtx context.Context, w runtime.WorkItem) (tg.InputPeerClass, error) {
+			if w.Peer.Kind == runtime.PeerUser {
+				v, found, fErr := stack.peerStore.Find(rCtx, peers.Key{Prefix: "users_", ID: w.Peer.ID})
+				if fErr == nil && found {
+					return &tg.InputPeerUser{UserID: w.Peer.ID, AccessHash: v.AccessHash}, nil
+				}
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	disp, err := runtime.NewDispatcher(runtime.DispatcherConfig{
+		NumShards:          2,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  2 * time.Second,
+		Logger:             stack.logger,
+		ClassAHandler:      classAHandler,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := disp.Start(); err != nil {
+		t.Fatalf("disp.Start: %v", err)
+	}
+	defer func() { _ = disp.Close(ctx) }()
+
+	// Dispatch .ping through Dispatcher -> ClassAHandler -> Registry -> diagnostics.handlePing -> TGResponder.
+	if err := disp.Handle(ctx, &tg.Updates{
+		Users: []tg.UserClass{&tg.User{ID: selfID, AccessHash: 123, FirstName: "Owner"}},
+		Updates: []tg.UpdateClass{
+			&tg.UpdateNewMessage{
+				Message: &tg.Message{
+					ID:      10,
+					Out:     true,
+					PeerID:  &tg.PeerUser{UserID: selfID},
+					FromID:  &tg.PeerUser{UserID: selfID},
+					Message: ".ping",
+					Date:    1700000009,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("disp.Handle(.ping): %v", err)
+	}
+
+	if !strings.Contains(pingReply, "Local dispatch processing time:") || strings.Contains(pingReply, "unavailable") {
+		t.Fatalf("expected real DispatchedAt measurement via dispatch pipeline, got: %q", pingReply)
 	}
 }

@@ -755,4 +755,16 @@ func TestCommandContextPreservesDispatchedAt(t *testing.T) {
 	if !seen.Equal(ts) {
 		t.Fatalf("DispatchedAt = %v, want %v", seen, ts)
 	}
+
+	// NewCommandContext populates DispatchedAt automatically when zero.
+	ctxAuto := NewCommandContext(CommandContextParams{
+		Ctx:      context.Background(),
+		SelfID:   1,
+		SenderID: 1,
+		Peer:     PeerKey{Kind: PeerUser, ID: 1},
+		Parsed:   ParseResult{Command: "ping"},
+	})
+	if ctxAuto.DispatchedAt.IsZero() {
+		t.Fatal("expected NewCommandContext to populate non-zero DispatchedAt")
+	}
 }

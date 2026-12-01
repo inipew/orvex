@@ -84,6 +84,31 @@ func ValidateFlagSpecs(specs []FlagSpec) error {
 	return nil
 }
 
+// ExtractCommandName extracts the lowercase command token if rawText starts
+// with one of prefixes, without validating flags. Returns "" if not a command.
+func ExtractCommandName(rawText string, prefixes []string) string {
+	if len(prefixes) == 0 {
+		return ""
+	}
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return ""
+	}
+	matchedPrefix := matchLongestPrefix(trimmed, prefixes)
+	if matchedPrefix == "" {
+		return ""
+	}
+	rest := strings.TrimSpace(trimmed[len(matchedPrefix):])
+	if rest == "" {
+		return ""
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToLower(fields[0])
+}
+
 // ParseCommand matches rawText against prefixes (longest-prefix match),
 // tokenizes quoted arguments in pure Go, and validates flags against specs.
 func ParseCommand(rawText string, prefixes []string, specs []FlagSpec) (ParseResult, error) {

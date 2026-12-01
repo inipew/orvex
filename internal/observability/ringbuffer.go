@@ -22,8 +22,8 @@ type RingBuffer struct {
 	count   int
 }
 
-// NewRingBuffer constructs a RingBuffer with capacity maxEntries (defaulting to
-// and clamped at DefaultRingBufferEntries).
+// NewRingBuffer constructs a RingBuffer with capacity maxEntries, defaulting to
+// DefaultRingBufferEntries when <= 0 and clamping to DefaultRingBufferEntries.
 func NewRingBuffer(maxEntries int) *RingBuffer {
 	if maxEntries <= 0 || maxEntries > DefaultRingBufferEntries {
 		maxEntries = DefaultRingBufferEntries
