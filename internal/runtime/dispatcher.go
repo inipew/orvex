@@ -226,9 +226,10 @@ func (d *Dispatcher) processClassBLocal(item WorkItem) {
 
 // Handle unpacks u, classifies each update, and dispatches Class A (bounded
 // synchronous ack under one shared ClassAAckDeadline) and Class B (non-blocking shed-only).
-// Unrecognized inner updates (ClassUnknown) are counted in UnknownInnerUpdates
-// and fail closed with ErrUnknownInnerUpdate without invoking ClassAHandler or
-// admitting Class B items.
+// Unrecognized inner updates (ClassUnknown) are counted in UnknownInnerUpdates,
+// debug-logged by type name, and skipped safely without invoking ClassAHandler or
+// admitting Class B items so valid MTProto updates not yet modeled by ORVEX do
+// not halt updates.Manager.
 //
 // Delivery semantics: if a multi-item batch fails Class A admission partway
 // through, Handle returns an error (fail-closed acknowledgment) so gotd halts
@@ -273,22 +274,34 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 
 	var unknownCount uint64
 	hasClassA := false
+	hasClassB := false
 	for _, item := range items {
 		switch item.Class {
 		case ClassA:
 			hasClassA = true
+		case ClassB:
+			hasClassB = true
 		case ClassUnknown:
 			unknownCount++
+			if d.cfg.Logger != nil {
+				d.cfg.Logger.Debug("ignoring unhandled inner update type", zap.String("update_type", fmt.Sprintf("%T", item.Update)))
+			}
 		}
 	}
 	if unknownCount > 0 {
 		d.metrics.UnknownInnerUpdates.Add(unknownCount)
-		return ErrUnknownInnerUpdate
+	}
+	if !hasClassA && !hasClassB {
+		return nil
 	}
 
-	// Pure Class B batch: non-blocking shed-only admission, return nil immediately.
+	// Pure Class B batch (with any unhandled ClassUnknown skipped): non-blocking
+	// shed-only admission, return nil immediately.
 	if !hasClassA {
 		for _, item := range items {
+			if item.Class != ClassB {
+				continue
+			}
 			s := d.shards[item.Peer.ShardIndex(len(d.shards))]
 			_ = s.admitClassB(item, &d.metrics)
 		}
@@ -300,6 +313,9 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	// halts checkpoint advancement for the batch.
 	waitChans := make([]chan error, 0, len(items))
 	for _, item := range items {
+		if item.Class == ClassUnknown {
+			continue
+		}
 		s := d.shards[item.Peer.ShardIndex(len(d.shards))]
 		if item.Class == ClassB {
 			_ = s.admitClassB(item, &d.metrics)

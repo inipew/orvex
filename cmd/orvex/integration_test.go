@@ -542,7 +542,7 @@ func TestPhase2FailureMatrixAndObservabilityRedaction(t *testing.T) {
 		t.Fatalf("secret leaked in Phase 2 logger output: %s", stack.logBuf.String())
 	}
 
-	// 4. Unknown inner update fails closed with ErrUnknownInnerUpdate through Dispatcher.
+	// 4. Unhandled inner update is counted and ignored safely through Dispatcher.
 	disp2, err := runtime.NewDispatcher(runtime.DispatcherConfig{
 		NumShards:          2,
 		ShardQueueCapacity: 4,
@@ -556,8 +556,11 @@ func TestPhase2FailureMatrixAndObservabilityRedaction(t *testing.T) {
 		t.Fatalf("disp2.Start: %v", err)
 	}
 	defer func() { _ = disp2.Close(ctx) }()
-	if err := disp2.Handle(ctx, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateConfig{}}}); !errors.Is(err, runtime.ErrUnknownInnerUpdate) {
-		t.Fatalf("unknown inner update err = %v, want ErrUnknownInnerUpdate", err)
+	if err := disp2.Handle(ctx, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateConfig{}}}); err != nil {
+		t.Fatalf("unhandled inner update err = %v, want nil", err)
+	}
+	if got := disp2.Metrics().UnknownInnerUpdates.Load(); got != 1 {
+		t.Fatalf("UnknownInnerUpdates = %d, want 1", got)
 	}
 
 	// 5. TaskTracker structured logger records background task failures via stack.logger.
