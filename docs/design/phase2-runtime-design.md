@@ -1,4 +1,4 @@
-# ORVEX Phase 2 — Runtime Design Specification (`P2-DESIGN-REV-2`)
+# ORVEX Phase 2 — Runtime Design Specification (`P2-DESIGN-REV-3`)
 
 - **Status:** PROPOSED FOR INDEPENDENT REVIEW (Design Gate)
 - **Phase:** 2 — Runtime Core, Update Dispatcher, Bootstrap, Command & Plugin Substrate
@@ -73,7 +73,7 @@ In Phase 1 (`internal/tgadapter/runner.go`), `NewRunner` binds a local `updMgr` 
 
 - **Generation & Instance Ownership:**
   - `Runner` maintains an atomic or mutex-protected `activeGen uint64` and `activeMgr *updates.Manager` alongside lifecycle `state`.
-  - `telegram.Options.UpdateHandler` delegates via a race-safe `Runner.dispatchIncoming(ctx, u)` method that loads the current active `*updates.Manager` snapshot (or drops with an explicit lifecycle-inactive path when `state != initialized && state != starting`, preserving `BeforeRunDrop` semantics).
+  - `telegram.Options.UpdateHandler` delegates via a race-safe `Runner.dispatchIncoming(ctx, u)` method that loads the current active `*updates.Manager` snapshot and checks the combined readiness gate (`runnerState == initialized && dispatcherAccepting`). Updates arriving during `stopped`, `starting`, or `stopping` are **never** dispatched to `updates.Manager` or `Dispatcher` (dropped via the explicit lifecycle-inactive path, preserving `BeforeRunDrop` semantics).
 
 - **Locking Rule (No Lock Held Across `Manager.Run`):**
   - The lifecycle mutex (`mu sync.Mutex`) protects **only** state transitions, generation increments, and pointer swaps.
@@ -93,12 +93,21 @@ In Phase 1 (`internal/tgadapter/runner.go`), `NewRunner` binds a local `updMgr` 
 ### 4.1 Explicit Distinction
 Because `gotd`'s `updates.Manager.Run` invokes `opt.OnStart(ctx)` **after** `loadState` and `m.state = newState(...)` but **before** `state.Run(ctx)` (which immediately runs startup `getDifference` and calls `UpdateHandler`), `OnStart` does **not** mean the main `select` loop is already running, nor can `DispatcherAccepting` wait until after `Run` returns.
 
-ORVEX defines two distinct readiness signals:
+ORVEX defines two distinct readiness signals and a single combined admission gate:
 
 | Signal | Meaning | When Set True | When Set False |
 |---|---|---|---|
-| `ManagerInitialized` | `gotd` `updates.Manager` has loaded/verified state, constructed `m.state`, and invoked `OnStart(ctx)`. | Inside `opt.OnStart(ctx)` callback. | When `Manager.Run` exits (via `defer` on `Run` exit) or fails before `OnStart`. |
+| `ManagerInitialized` | `gotd` `updates.Manager` has loaded/verified state, constructed `m.state`, and invoked `OnStart(ctx)` (`runnerState == initialized`). | Inside `opt.OnStart(ctx)` callback. | When `Manager.Run` exits (via `defer` on `Run` exit) or fails before `OnStart`. |
 | `DispatcherAccepting` | ORVEX `Dispatcher` workers and dependencies are initialized and ready to enqueue incoming `tg.UpdatesClass` payloads (including startup `getDifference` updates). | **Before** `Manager.Run()` is invoked (after `Dispatcher.Start()` succeeds). | On `Dispatcher.Close()` / shutdown, or immediately if pre-`OnStart` setup fails. |
+
+**Combined Update Acceptance Table (`runnerState == initialized && dispatcherAccepting`):**
+
+| `runnerState` | Meaning | Dispatcher Accepts Update? |
+|---|---|---|
+| `stopped` | No active `Manager.Run()` | **No** |
+| `starting` | `Manager.Run()` executing pre-`OnStart` setup | **No** |
+| `initialized` | `OnStart(ctx)` has been invoked (`ManagerInitialized = true`) | **Yes, iff `dispatcherAccepting == true`** |
+| `stopping` | Shutdown/cancellation in progress; waiting for `Run()` to return | **No** |
 
 ### 4.2 Failure Handling Before `OnStart`
 - If bootstrap inspection, `Dispatcher.Start()`, or `Manager.Run()` fails **before** `opt.OnStart(ctx)` is reached:
@@ -234,7 +243,17 @@ Per-shard atomic reservation state (protected by shard mutex/cond):
 - `totalQueued = classAQueued + classBQueued`, invariant `0 <= totalQueued <= Q`.
 - `classBQueued`, invariant `0 <= classBQueued <= classBMax`.
 
-**Strict Priority Dequeue:** The shard worker **always** dequeues from `classALane` first whenever `classALane` is non-empty, preserving per-`PeerKey` FIFO order within `classALane`, and only dequeues from `classBLane` when `classALane` is empty. Class A items therefore never wait behind queued Class B items. (Class B handlers must also remain brief and non-blocking so an in-flight Class B item does not stall the worker.)
+**Strict Priority Dequeue:** The shard worker **always** dequeues from `classALane` first whenever `classALane` is non-empty, preserving per-`PeerKey` FIFO order within `classALane`, and only dequeues from `classBLane` when `classALane` is empty. Class A items therefore never wait behind queued Class B items.
+
+**Class B Synchronous Execution Contract (`P2-DESIGN-REV-3`):**
+Because each shard has a single worker goroutine (no second Dispatcher worker pool is created), an in-flight Class B handler that blocks would still delay the next Class A dequeue on that shard. Therefore, every Class B handler **must** obey the following strict contract:
+- **No Telegram RPCs.**
+- **No network or disk I/O waits.**
+- **No blocking database operations.**
+- **No waiting on channels, semaphores, or potentially long-held locks.**
+- **No heavy CPU or unpredictable-duration work.**
+- **Only brief, bounded local in-memory processing.**
+Any work requiring RPCs, database access, or extended execution **must not** run as a synchronous Class B handler; it must be routed through the appropriate Class A / phase-designated mechanism rather than spawning a second worker pool in `Dispatcher`.
 
 ### 7.2 Admission Rules
 - **Class B (Non-Blocking, Shed-Only):**
@@ -449,6 +468,8 @@ All Phase 2 tests must pass under `go test -race ./...` using deterministic sync
 30. `CommandContext` parser: multi-prefix longest match, quoted args, `--flag=value`, unknown flag rejection (`ErrUnknownFlag`), and duplicate flag rejection (`ErrDuplicateFlag`).
 31. `Responder`: `EditOrReply` outgoing-edit vs incoming-reply/fallback behavior, and `AutoDelete` bounded cooperative cancellation on shutdown.
 32. `Middleware` authorization pipeline: `#noub` chat opt-out, scope gating (`private`/`group`/`channel`/`bot`), `owner` vs `sudo` (`addsudo` + `addscmd` allowlist), and `OnlyAdmins` ordering.
+33. `Runner` `starting` gate: updates arriving while `runnerState == starting` (before `OnStart`) are rejected/dropped, while startup `getDifference` updates emitted after `OnStart` (`runnerState == initialized && dispatcherAccepting`) succeed.
+34. Class B non-blocking execution contract: verifies Class B handlers perform only brief local processing and do not stall Class A without introducing a second Dispatcher worker pool.
 
 ---
 
@@ -457,6 +478,6 @@ All Phase 2 tests must pass under `go test -race ./...` using deterministic sync
 Phase 2 is eligible for acceptance only when all of the following are verified on `main`:
 1. All Phase 2 packages compile cleanly (`go build ./...`) and pass `go vet ./...`, `gofmt`, and `go test -race ./...` with zero skipped assertions on core invariants.
 2. `migrations.Phase2()` cleanly migrates from `migrations.Phase1()` without altering Phase 1 tables destructively.
-3. All 32 test scenarios in Section 14 are implemented and passing deterministically without fixed sleeps.
+3. All 34 test scenarios in Section 14 are implemented and passing deterministically without fixed sleeps.
 4. No secret material leaks in logs or errors (`internal/observability` redaction preserved).
 5. `research.md` and approved R0–R6 (`D01`–`D15`) invariants remain intact.
