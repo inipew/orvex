@@ -8,6 +8,33 @@
 
 ## 1. Audit of Current Implementation (`c23b64e`)
 
+```mermaid
+sequenceDiagram
+    participant Main
+    participant Runner
+    participant Hook as OnAuthenticated
+    participant Dispatcher
+    participant Shutdown
+    participant Tracker
+    participant SQLite
+
+    Main->>Runner: Run()
+    Runner->>Hook: OnAuthenticated()
+    Hook->>Dispatcher: Create and Start()
+    Note over Hook,Dispatcher: Komposisi masih berlangsung
+
+    Main->>Shutdown: SIGTERM
+    Shutdown->>Runner: StopUpdates()
+    Shutdown->>Runner: Cancel + Join()
+
+    Note over Shutdown,Runner: Join bisa timeout
+
+    Shutdown->>Dispatcher: Ambil Dispatcher
+    Shutdown->>Tracker: Close()
+    Shutdown->>SQLite: Close()
+    Hook->>Dispatcher: Publish / Close()
+```
+
 ### Deviations Found
 1. **No in-flight `OnAuthenticated` barrier during shutdown:**  
    When `Runner.Run` join timed out (`runnerJoined == false`), `orderedShutdown` called `takeDispatcherForShutdown()`, saw `lc.disp == nil`, and proceeded to `TaskTracker.Close()` while `onAuthenticated` was still running. If `onAuthenticated` subsequently finished creating `Dispatcher`, it closed `Dispatcher` **after** `TaskTracker` had already been closed.
@@ -45,6 +72,33 @@
 ---
 
 ## 4. Authoritative 8-Step Shutdown Sequence
+
+```mermaid
+flowchart TD
+    A["Production Runtime"] --> B["Initialize Config, Logger, SQLite"]
+    B --> C["Initialize Stores, Plugins, TaskTracker"]
+    C --> D["Create Runner"]
+    D --> E["Runner.Run"]
+    E --> F["OnAuthenticated"]
+    F --> G{"Shutdown gate open?"}
+    G -->|No| H["Reject composition"]
+    G -->|Yes| I["Build ClassAHandler"]
+    I --> J["Create Dispatcher"]
+    J --> K["Start Dispatcher"]
+    K --> L{"Shutdown gate still open?"}
+    L -->|No| M["Close unpublished Dispatcher"]
+    L -->|Yes| N["Publish Dispatcher"]
+    N --> O["Start accepting updates"]
+
+    P["SIGINT / SIGTERM / Runtime failure"] --> Q["Close shutdown gate"]
+    Q --> R["Stop accepting new updates"]
+    R --> S["Cancel Runner"]
+    S --> T["Join Runner and in-flight hooks"]
+    T --> U["Close Dispatcher"]
+    U --> V["Close TaskTracker"]
+    V --> W["Close SQLite pools"]
+    W --> X["Sync Logger"]
+```
 
 Bounded by a single shared `shutCtx` (`ORVEX_SHUTDOWN_TIMEOUT`):
 
