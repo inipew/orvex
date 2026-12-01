@@ -29,6 +29,8 @@ var (
 	ErrCommandNotFound = errors.New("plugins: command not found")
 	// ErrPluginDisabled indicates the owning plugin is currently disabled.
 	ErrPluginDisabled = errors.New("plugins: plugin is disabled")
+	// ErrPluginProtected indicates a protected core/admin plugin cannot be disabled.
+	ErrPluginProtected = errors.New("plugins: plugin is protected")
 	// ErrRegistryHydrated indicates Register was called after startup hydration.
 	ErrRegistryHydrated = errors.New("plugins: cannot register plugins after hydration")
 	// ErrRegistryNotHydrated indicates execution or mutation was attempted before Hydrate succeeded.
@@ -90,6 +92,7 @@ type PluginDef struct {
 	Name           string
 	Description    string
 	DefaultEnabled bool
+	Protected      bool
 	Commands       []CommandDef
 }
 
@@ -98,6 +101,7 @@ type PluginSnapshot struct {
 	Name        string
 	Description string
 	Enabled     bool
+	Protected   bool
 	Commands    []string
 	Config      map[string]string
 }
@@ -270,6 +274,7 @@ func (r *Registry) Register(def PluginDef) error {
 		Name:           name,
 		Description:    def.Description,
 		DefaultEnabled: def.DefaultEnabled,
+		Protected:      def.Protected,
 		Commands:       copiedCmds,
 	}
 	r.plugins[name] = &pluginEntry{
@@ -321,6 +326,9 @@ func (r *Registry) Hydrate(ctx context.Context) error {
 			ent.enabled = enabled
 		} else {
 			ent.enabled = ent.def.DefaultEnabled
+		}
+		if ent.def.Protected {
+			ent.enabled = true
 		}
 		if cfg, ok := configs[name]; ok {
 			ent.config = maps.Clone(cfg)
@@ -486,6 +494,9 @@ func (r *Registry) setPluginEnabled(ctx context.Context, name string, enabled bo
 	if !exists {
 		return fmt.Errorf("%w: %s", ErrPluginNotFound, name)
 	}
+	if !enabled && ent.def.Protected {
+		return fmt.Errorf("%w: %s", ErrPluginProtected, name)
+	}
 
 	if err := r.store.SetPluginEnabled(ctx, name, enabled, time.Now().Unix()); err != nil {
 		return err
@@ -556,6 +567,7 @@ func (r *Registry) Snapshot() []PluginSnapshot {
 			Name:        ent.def.Name,
 			Description: ent.def.Description,
 			Enabled:     ent.enabled,
+			Protected:   ent.def.Protected,
 			Commands:    cmds,
 			Config:      maps.Clone(ent.config),
 		})

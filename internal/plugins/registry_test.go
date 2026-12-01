@@ -436,3 +436,39 @@ func TestRegistryListCommandsCanonicalDefensiveNoConfig(t *testing.T) {
 		t.Fatalf("ListCommands returned non-defensive slice: %+v", again[1].Command)
 	}
 }
+
+func TestRegistryProtectedPluginCannotBeDisabled(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := openRegistryDeps(t)
+
+	reg, err := NewRegistry(RegistryConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if err := reg.Register(PluginDef{
+		Name:           "core",
+		DefaultEnabled: true,
+		Protected:      true,
+		Commands: []CommandDef{{
+			Name:    "help",
+			Handler: func(*runtime.CommandContext) error { return nil },
+		}},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := reg.Hydrate(ctx); err != nil {
+		t.Fatalf("Hydrate: %v", err)
+	}
+	revBefore := reg.Revision()
+
+	if err := reg.DisablePlugin(ctx, "core"); !errors.Is(err, ErrPluginProtected) {
+		t.Fatalf("DisablePlugin(protected) = %v, want ErrPluginProtected", err)
+	}
+	if reg.Revision() != revBefore {
+		t.Fatalf("revision changed on rejected disable: got %d, want %d", reg.Revision(), revBefore)
+	}
+	snaps := reg.Snapshot()
+	if len(snaps) != 1 || !snaps[0].Enabled || !snaps[0].Protected {
+		t.Fatalf("unexpected protected snapshot: %+v", snaps)
+	}
+}

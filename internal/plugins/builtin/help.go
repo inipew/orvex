@@ -40,6 +40,7 @@ func NewCorePlugin(reg *plugins.Registry, policyStore runtime.PolicyStore) (plug
 		Name:           "core",
 		Description:    "Core command discovery and help",
 		DefaultEnabled: true,
+		Protected:      true,
 		Commands: []plugins.CommandDef{
 			{
 				Name:        "help",
