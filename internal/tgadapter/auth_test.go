@@ -170,3 +170,53 @@ func TestTerminalInputRejectsNonTTY(t *testing.T) {
 		t.Fatalf("NewTerminalInput(pipe) = %v, want ErrNotATerminal or ErrUnsupportedTerminal", err)
 	}
 }
+
+type failingWriter struct {
+	err error
+}
+
+func (f failingWriter) Write([]byte) (int, error) {
+	return 0, f.err
+}
+
+func TestNewInteractiveAuthenticatorRejectsNilWriter(t *testing.T) {
+	_, err := NewInteractiveAuthenticator(&stubPromptInput{}, nil)
+	if err == nil {
+		t.Fatal("expected error for nil output writer")
+	}
+
+	// Struct literal without out must also fail closed on AcceptTermsOfService.
+	auth := &InteractiveAuthenticator{
+		input: &stubPromptInput{
+			fn: func(context.Context, string, bool) (string, error) {
+				t.Fatal("ReadLine must not be called when output writer is nil")
+				return "yes", nil
+			},
+		},
+	}
+	if err := auth.AcceptTermsOfService(context.Background(), tg.HelpTermsOfService{Text: "Terms"}); err == nil {
+		t.Fatal("expected error when InteractiveAuthenticator.out is nil")
+	}
+}
+
+func TestAcceptTermsOfServiceFailingWriterDoesNotPrompt(t *testing.T) {
+	writeErr := errors.New("stdout broken")
+	promptCalled := false
+	auth, err := NewInteractiveAuthenticator(&stubPromptInput{
+		fn: func(context.Context, string, bool) (string, error) {
+			promptCalled = true
+			return "yes", nil
+		},
+	}, failingWriter{err: writeErr})
+	if err != nil {
+		t.Fatalf("NewInteractiveAuthenticator: %v", err)
+	}
+
+	err = auth.AcceptTermsOfService(context.Background(), tg.HelpTermsOfService{Text: "Terms body"})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("AcceptTermsOfService error = %v, want %v", err, writeErr)
+	}
+	if promptCalled {
+		t.Fatal("ReadLine must not be called when displaying Terms of Service fails")
+	}
+}

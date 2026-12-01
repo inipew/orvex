@@ -14,12 +14,33 @@ import (
 
 const terminalPollTimeoutMs = 50
 
+type linuxTermOps struct {
+	getTermios func(fd int) (*unix.Termios, error)
+	setTermios func(fd int, t *unix.Termios) error
+	poll       func(fds []unix.PollFd, timeout int) (int, error)
+	read       func(fd int, p []byte) (int, error)
+}
+
+func defaultLinuxTermOps() linuxTermOps {
+	return linuxTermOps{
+		getTermios: func(fd int) (*unix.Termios, error) {
+			return unix.IoctlGetTermios(fd, unix.TCGETS)
+		},
+		setTermios: func(fd int, t *unix.Termios) error {
+			return unix.IoctlSetTermios(fd, unix.TCSETS, t)
+		},
+		poll: unix.Poll,
+		read: unix.Read,
+	}
+}
+
 // TerminalInput implements PromptInput for Linux TTY file descriptors using
 // unix.Poll so context cancellation aborts reads immediately without leaving a
 // blocked background goroutine.
 type TerminalInput struct {
 	fd  int
 	out io.Writer
+	ops linuxTermOps
 }
 
 // NewTerminalInput validates that fd refers to an interactive terminal and
@@ -28,21 +49,25 @@ func NewTerminalInput(fd int, out io.Writer) (*TerminalInput, error) {
 	if fd < 0 {
 		return nil, ErrNotATerminal
 	}
-	if _, err := unix.IoctlGetTermios(fd, unix.TCGETS); err != nil {
+	if out == nil {
+		return nil, errors.New("tgadapter: terminal output writer must not be nil")
+	}
+	ops := defaultLinuxTermOps()
+	if _, err := ops.getTermios(fd); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotATerminal, err)
 	}
-	if out == nil {
-		out = io.Discard
-	}
-	return &TerminalInput{fd: fd, out: out}, nil
+	return &TerminalInput{fd: fd, out: out, ops: ops}, nil
 }
 
 // ReadLine writes prompt to out, optionally disables terminal echo when secret
-// is true (always restoring termios on return), and polls fd until a line is
-// read, EOF occurs, or ctx is canceled.
-func (t *TerminalInput) ReadLine(ctx context.Context, prompt string, secret bool) (string, error) {
+// is true (always restoring termios on return and propagating any restoration
+// error), and polls fd until a line is read, EOF occurs, or ctx is canceled.
+func (t *TerminalInput) ReadLine(ctx context.Context, prompt string, secret bool) (line string, err error) {
 	if t == nil {
 		return "", errors.New("tgadapter: nil terminal input")
+	}
+	if t.out == nil {
+		return "", errors.New("tgadapter: terminal output writer must not be nil")
 	}
 	if ctx == nil {
 		return "", errors.New("tgadapter: ctx must not be nil")
@@ -50,28 +75,41 @@ func (t *TerminalInput) ReadLine(ctx context.Context, prompt string, secret bool
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	ops := t.ops
+	if ops.getTermios == nil {
+		ops = defaultLinuxTermOps()
+	}
 
 	if secret {
-		orig, err := unix.IoctlGetTermios(t.fd, unix.TCGETS)
-		if err != nil {
-			return "", fmt.Errorf("tgadapter: get terminal attributes: %w", err)
+		orig, gErr := ops.getTermios(t.fd)
+		if gErr != nil {
+			return "", fmt.Errorf("tgadapter: get terminal attributes: %w", gErr)
 		}
 		noEcho := *orig
 		noEcho.Lflag &^= unix.ECHO
 		noEcho.Lflag |= unix.ICANON | unix.ISIG
 		noEcho.Iflag |= unix.ICRNL
-		if err := unix.IoctlSetTermios(t.fd, unix.TCSETS, &noEcho); err != nil {
-			return "", fmt.Errorf("tgadapter: disable terminal echo: %w", err)
+		if sErr := ops.setTermios(t.fd, &noEcho); sErr != nil {
+			return "", fmt.Errorf("tgadapter: disable terminal echo: %w", sErr)
 		}
 		defer func() {
-			_ = unix.IoctlSetTermios(t.fd, unix.TCSETS, orig)
-			_, _ = io.WriteString(t.out, "\n")
+			if rErr := ops.setTermios(t.fd, orig); rErr != nil {
+				restoreErr := fmt.Errorf("tgadapter: restore terminal attributes: %w", rErr)
+				err = errors.Join(err, restoreErr)
+				line = ""
+				return
+			}
+			if _, wErr := io.WriteString(t.out, "\n"); wErr != nil {
+				writeErr := fmt.Errorf("tgadapter: write terminal newline: %w", wErr)
+				err = errors.Join(err, writeErr)
+				line = ""
+			}
 		}()
 	}
 
 	if prompt != "" {
-		if _, err := io.WriteString(t.out, prompt); err != nil {
-			return "", err
+		if _, wErr := io.WriteString(t.out, prompt); wErr != nil {
+			return "", wErr
 		}
 	}
 
@@ -83,16 +121,16 @@ func (t *TerminalInput) ReadLine(ctx context.Context, prompt string, secret bool
 	}}
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
+		if cErr := ctx.Err(); cErr != nil {
+			return "", cErr
 		}
 		pollFds[0].Revents = 0
-		n, err := unix.Poll(pollFds, terminalPollTimeoutMs)
-		if err != nil {
-			if errors.Is(err, unix.EINTR) {
+		n, pErr := ops.poll(pollFds, terminalPollTimeoutMs)
+		if pErr != nil {
+			if errors.Is(pErr, unix.EINTR) {
 				continue
 			}
-			return "", fmt.Errorf("tgadapter: poll terminal input: %w", err)
+			return "", fmt.Errorf("tgadapter: poll terminal input: %w", pErr)
 		}
 		if n == 0 {
 			continue
@@ -101,7 +139,7 @@ func (t *TerminalInput) ReadLine(ctx context.Context, prompt string, secret bool
 			return "", errors.New("tgadapter: terminal input error")
 		}
 		if pollFds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
-			nr, rErr := unix.Read(t.fd, b[:])
+			nr, rErr := ops.read(t.fd, b[:])
 			if rErr != nil {
 				if errors.Is(rErr, unix.EINTR) || errors.Is(rErr, unix.EAGAIN) {
 					time.Sleep(5 * time.Millisecond)

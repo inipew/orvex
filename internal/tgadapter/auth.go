@@ -40,12 +40,14 @@ type InteractiveAuthenticator struct {
 }
 
 // NewInteractiveAuthenticator constructs an InteractiveAuthenticator.
+// Both input and out must be non-nil so prompts and Terms of Service notices
+// are never silently discarded.
 func NewInteractiveAuthenticator(input PromptInput, out io.Writer) (*InteractiveAuthenticator, error) {
 	if input == nil {
 		return nil, errors.New("tgadapter: prompt input must not be nil")
 	}
 	if out == nil {
-		out = io.Discard
+		return nil, errors.New("tgadapter: output writer must not be nil")
 	}
 	return &InteractiveAuthenticator{
 		input: input,
@@ -106,8 +108,13 @@ func (a *InteractiveAuthenticator) AcceptTermsOfService(ctx context.Context, tos
 	if a == nil || a.input == nil {
 		return errors.New("tgadapter: authenticator is not initialized")
 	}
+	if a.out == nil {
+		return errors.New("tgadapter: output writer must not be nil")
+	}
 	if tos.Text != "" {
-		_, _ = fmt.Fprintf(a.out, "\n--- Telegram Terms of Service ---\n%s\n---------------------------------\n", tos.Text)
+		if _, err := fmt.Fprintf(a.out, "\n--- Telegram Terms of Service ---\n%s\n---------------------------------\n", tos.Text); err != nil {
+			return fmt.Errorf("tgadapter: display terms of service: %w", err)
+		}
 	}
 	line, err := a.input.ReadLine(ctx, "Accept Telegram Terms of Service? [y/N]: ", false)
 	if err != nil {

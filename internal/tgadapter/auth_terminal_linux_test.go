@@ -102,3 +102,88 @@ func TestTerminalInputLinuxPTYReadSecretAndCancel(t *testing.T) {
 		t.Fatalf("goroutine count increased from %d to %d after canceled ReadLine", beforeG, afterG)
 	}
 }
+
+type failOnSecondWrite struct {
+	fail bool
+	err  error
+}
+
+func (w *failOnSecondWrite) Write(p []byte) (int, error) {
+	if w.fail {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestTerminalInputSecretRestoreAndNewlineErrorsPropagated(t *testing.T) {
+	readSecretLine := func(buf []byte, ops *linuxTermOps) {
+		idx := 0
+		ops.poll = func(fds []unix.PollFd, _ int) (int, error) {
+			fds[0].Revents = unix.POLLIN
+			return 1, nil
+		}
+		ops.read = func(_ int, p []byte) (int, error) {
+			p[0] = buf[idx]
+			idx++
+			return 1, nil
+		}
+	}
+
+	t.Run("termios restore failure is propagated", func(t *testing.T) {
+		restoreErr := errors.New("restore failed")
+		setCalls := 0
+		var out bytes.Buffer
+		ops := linuxTermOps{
+			getTermios: func(int) (*unix.Termios, error) {
+				return &unix.Termios{Lflag: unix.ECHO}, nil
+			},
+			setTermios: func(int, *unix.Termios) error {
+				setCalls++
+				if setCalls == 2 {
+					return restoreErr
+				}
+				return nil
+			},
+		}
+		readSecretLine([]byte("secret\n"), &ops)
+
+		ti := &TerminalInput{fd: 0, out: &out, ops: ops}
+		got, err := ti.ReadLine(context.Background(), "Pass: ", true)
+		if !errors.Is(err, restoreErr) || got != "" {
+			t.Fatalf("ReadLine = (%q, %v), want empty string and %v", got, err, restoreErr)
+		}
+	})
+
+	t.Run("newline write failure after secret read is propagated", func(t *testing.T) {
+		writeErr := errors.New("newline write failed")
+		w := &failOnSecondWrite{err: writeErr}
+		ops := linuxTermOps{
+			getTermios: func(int) (*unix.Termios, error) {
+				return &unix.Termios{Lflag: unix.ECHO}, nil
+			},
+			setTermios: func(int, *unix.Termios) error {
+				return nil
+			},
+		}
+		idx := 0
+		data := []byte("secret\n")
+		ops.poll = func(fds []unix.PollFd, _ int) (int, error) {
+			fds[0].Revents = unix.POLLIN
+			return 1, nil
+		}
+		ops.read = func(_ int, p []byte) (int, error) {
+			p[0] = data[idx]
+			idx++
+			if idx == len(data) {
+				w.fail = true
+			}
+			return 1, nil
+		}
+
+		ti := &TerminalInput{fd: 0, out: w, ops: ops}
+		got, err := ti.ReadLine(context.Background(), "Pass: ", true)
+		if !errors.Is(err, writeErr) || got != "" {
+			t.Fatalf("ReadLine = (%q, %v), want empty string and %v", got, err, writeErr)
+		}
+	})
+}
