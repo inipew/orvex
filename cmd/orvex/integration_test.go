@@ -430,6 +430,13 @@ func TestPhase2EndToEndPipelineAndAutoDelete(t *testing.T) {
 	if runner.IsReady() || disp.IsAccepting() {
 		t.Fatal("expected Runner and Dispatcher non-ready after shutdown")
 	}
+	if got := stack.tracker.Metrics().TasksSucceeded.Load(); got != 1 {
+		t.Fatalf("TaskTracker TasksSucceeded = %d, want 1", got)
+	}
+	_ = stack.logger.Sync()
+	if !strings.Contains(stack.logBuf.String(), `"outcome":"executed"`) {
+		t.Fatalf("expected command executed outcome in structured logs, got: %s", stack.logBuf.String())
+	}
 }
 
 func TestPhase2FailureMatrixAndObservabilityRedaction(t *testing.T) {
@@ -556,7 +563,17 @@ func TestPhase2FailureMatrixAndObservabilityRedaction(t *testing.T) {
 	if strings.Contains(stack.logBuf.String(), "super-secret-bot-token") {
 		t.Fatalf("secret leaked in Phase 2 logger output: %s", stack.logBuf.String())
 	}
-	if !errors.Is(func() error { return nil }(), nil) {
-		t.Fatal("unreachable")
+
+	// 4. Unknown inner update fails closed with ErrUnknownInnerUpdate through Dispatcher.
+	disp2, _ := runtime.NewDispatcher(runtime.DispatcherConfig{
+		NumShards:          2,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  time.Second,
+		ClassAHandler:      func(context.Context, runtime.WorkItem) error { return nil },
+	})
+	_ = disp2.Start()
+	defer func() { _ = disp2.Close(ctx) }()
+	if err := disp2.Handle(ctx, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateConfig{}}}); !errors.Is(err, runtime.ErrUnknownInnerUpdate) {
+		t.Fatalf("unknown inner update err = %v, want ErrUnknownInnerUpdate", err)
 	}
 }

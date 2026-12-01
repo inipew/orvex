@@ -71,6 +71,7 @@ func run(ctx context.Context) error {
 	tracker, err := runtime.NewTaskTracker(runtime.TaskTrackerConfig{
 		MaxConcurrentTasks: 16,
 		RootCtx:            ctx,
+		Logger:             logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init task tracker: %w", err)
