@@ -565,15 +565,50 @@ func TestPhase2FailureMatrixAndObservabilityRedaction(t *testing.T) {
 	}
 
 	// 4. Unknown inner update fails closed with ErrUnknownInnerUpdate through Dispatcher.
-	disp2, _ := runtime.NewDispatcher(runtime.DispatcherConfig{
+	disp2, err := runtime.NewDispatcher(runtime.DispatcherConfig{
 		NumShards:          2,
 		ShardQueueCapacity: 4,
 		ClassAAckDeadline:  time.Second,
 		ClassAHandler:      func(context.Context, runtime.WorkItem) error { return nil },
 	})
-	_ = disp2.Start()
+	if err != nil {
+		t.Fatalf("NewDispatcher(disp2): %v", err)
+	}
+	if err := disp2.Start(); err != nil {
+		t.Fatalf("disp2.Start: %v", err)
+	}
 	defer func() { _ = disp2.Close(ctx) }()
 	if err := disp2.Handle(ctx, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateConfig{}}}); !errors.Is(err, runtime.ErrUnknownInnerUpdate) {
 		t.Fatalf("unknown inner update err = %v, want ErrUnknownInnerUpdate", err)
+	}
+
+	// 5. TaskTracker structured logger records background task failures via stack.logger.
+	failDone := make(chan struct{})
+	ttFail, err := runtime.NewTaskTracker(runtime.TaskTrackerConfig{
+		MaxConcurrentTasks: 2,
+		RootCtx:            ctx,
+		Logger:             stack.logger,
+		OnTaskDone: func(_ runtime.TaskInfo, _ time.Duration, _ error) {
+			close(failDone)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTaskTracker(ttFail): %v", err)
+	}
+	if _, err := ttFail.Go("failing-bg-task", runtime.PeerKey{Kind: runtime.PeerUser, ID: 1}, func(context.Context) error {
+		return errors.New("bg failure")
+	}); err != nil {
+		t.Fatalf("ttFail.Go: %v", err)
+	}
+	<-failDone
+	if err := ttFail.Close(ctx); err != nil {
+		t.Fatalf("ttFail.Close: %v", err)
+	}
+	if ttFail.Metrics().TasksFailed.Load() != 1 {
+		t.Fatalf("TasksFailed = %d, want 1", ttFail.Metrics().TasksFailed.Load())
+	}
+	_ = stack.logger.Sync()
+	if !strings.Contains(stack.logBuf.String(), "background task failed") {
+		t.Fatalf("expected TaskTracker failure log in stack.logBuf, got: %s", stack.logBuf.String())
 	}
 }
