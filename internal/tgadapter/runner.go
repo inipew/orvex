@@ -33,9 +33,11 @@ type RunnerConfig struct {
 // Runner owns the narrow lifecycle integration between ORVEX and gotd/td's
 // telegram.Client, updates.Manager, and peers.Manager.
 type Runner struct {
-	cfg     RunnerConfig
-	client  *telegram.Client
-	updates *updates.Manager
+	cfg             RunnerConfig
+	client          *telegram.Client
+	updates         *updates.Manager
+	peers           *peers.Manager
+	maxChannelDiffs int
 }
 
 // NewRunner validates cfg and constructs the gotd Client and updates.Manager
@@ -68,7 +70,10 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		maxChDiff = defaultMaxChannelDiffConcurrency
 	}
 
-	r := &Runner{cfg: cfg}
+	r := &Runner{
+		cfg:             cfg,
+		maxChannelDiffs: maxChDiff,
+	}
 
 	// Build client first so we have *tg.Client to wire peers.Manager.
 	opts := cfg.ClientOptions
@@ -94,6 +99,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		Storage: cfg.PeerStorage,
 		Cache:   cfg.PeerCache,
 	}.Build(r.client.API())
+	r.peers = peersMgr
 
 	updMgr = updates.New(NewUpdatesConfig(cfg.UpdateHandler, cfg.UpdateStorage, peersMgr, maxChDiff))
 	r.updates = updMgr
@@ -178,8 +184,33 @@ func (r *Runner) Run(ctx context.Context) error {
 	})
 }
 
+// PeersManager returns the gotd peers.Manager owned by this Runner.
+func (r *Runner) PeersManager() *peers.Manager {
+	if r == nil {
+		return nil
+	}
+	return r.peers
+}
+
+// RestartUpdates creates and runs a fresh updates.Manager using the Runner's
+// persistent UpdateStorage, PeersManager, UpdateHandler, and MaxChannelDiffs
+// with BeforeRunDrop, StopOnApplyError: true, and Forget: false.
+func (r *Runner) RestartUpdates(
+	ctx context.Context,
+	api updates.API,
+	userID int64,
+	isBot bool,
+	onStart func(context.Context),
+) error {
+	if r == nil {
+		return errors.New("tgadapter: runner is nil")
+	}
+	return RestartUpdatesRun(ctx, api, userID, isBot, r.cfg.UpdateHandler, r.cfg.UpdateStorage, r.peers, r.maxChannelDiffs, onStart)
+}
+
 // RestartUpdatesRun restarts an updates.Manager instance with Forget: false on
 // an already-connected API client (used after StopOnApplyError recovery).
+// It requires non-nil handler, storage, and peersMgr (no in-memory fallback).
 func RestartUpdatesRun(
 	ctx context.Context,
 	api updates.API,
@@ -188,10 +219,25 @@ func RestartUpdatesRun(
 	handler telegram.UpdateHandler,
 	storage updates.StateStorage,
 	peersMgr *peers.Manager,
+	maxChannelDiffs int,
+	onStart func(context.Context),
 ) error {
-	mgr := updates.New(NewUpdatesConfig(handler, storage, peersMgr, defaultMaxChannelDiffConcurrency))
+	if api == nil {
+		return errors.New("tgadapter: api must not be nil")
+	}
+	if handler == nil {
+		return errors.New("tgadapter: UpdateHandler must not be nil")
+	}
+	if storage == nil {
+		return errors.New("tgadapter: UpdateStorage must not be nil")
+	}
+	if peersMgr == nil {
+		return errors.New("tgadapter: PeersManager must not be nil")
+	}
+	mgr := updates.New(NewUpdatesConfig(handler, storage, peersMgr, maxChannelDiffs))
 	return mgr.Run(ctx, api, userID, updates.AuthOptions{
-		IsBot:  isBot,
-		Forget: false,
+		IsBot:   isBot,
+		Forget:  false,
+		OnStart: onStart,
 	})
 }

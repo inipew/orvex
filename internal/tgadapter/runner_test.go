@@ -10,6 +10,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgmock"
@@ -96,16 +97,27 @@ func TestNewRunnerValidationAndConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRunner failed: %v", err)
 	}
-	if r.Client() == nil || r.UpdatesManager() == nil {
-		t.Fatal("expected non-nil Client and UpdatesManager")
+	if r.Client() == nil || r.UpdatesManager() == nil || r.PeersManager() == nil {
+		t.Fatal("expected non-nil Client, UpdatesManager, and PeersManager")
 	}
 
-	cfg := NewUpdatesConfig(nopHandler, us, nil, 0)
+	cfg := NewUpdatesConfig(nopHandler, us, r.PeersManager(), 7)
 	if cfg.BeforeRun != updates.BeforeRunDrop {
 		t.Fatalf("BeforeRun = %v, want BeforeRunDrop", cfg.BeforeRun)
 	}
 	if !cfg.StopOnApplyError {
 		t.Fatal("expected StopOnApplyError == true")
+	}
+	if cfg.MaxChannelDifferenceConcurrency != 7 {
+		t.Fatalf("MaxChannelDifferenceConcurrency = %d, want 7", cfg.MaxChannelDifferenceConcurrency)
+	}
+	if cfg.AccessHasher == nil || cfg.UserAccessHasher == nil {
+		t.Fatal("expected AccessHasher and UserAccessHasher wired from PeersManager")
+	}
+
+	// RestartUpdatesRun must reject nil PeersManager (no silent in-memory fallback).
+	if err := RestartUpdatesRun(context.Background(), tg.NewClient(tgmock.NewRequire(t)), 1, false, nopHandler, us, nil, 4, nil); err == nil {
+		t.Fatal("expected RestartUpdatesRun to reject nil peersMgr")
 	}
 }
 
@@ -113,12 +125,15 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	_, _, _, us := newTestRunnerDeps(t)
+	sess, ps, pc, us := newTestRunnerDeps(t)
 
-	// Seed existing checkpoint (Pts=10, Date=100, Seq=1).
+	// Seed existing checkpoint (Pts=10, Date=100, Seq=1) and persistent channel access hash.
 	const uid int64 = 42
 	if err := us.SetState(ctx, uid, updates.State{Pts: 10, Qts: 0, Date: 100, Seq: 1}); err != nil {
 		t.Fatalf("SetState: %v", err)
+	}
+	if err := ps.Save(ctx, peers.Key{Prefix: "channel_", ID: 9001}, peers.Value{AccessHash: 555666}); err != nil {
+		t.Fatalf("ps.Save: %v", err)
 	}
 
 	// Mock API returning updates.differenceEmpty on both startup getDifference calls.
@@ -143,7 +158,21 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 		return nil
 	})
 
-	mgr := updates.New(NewUpdatesConfig(handler, us, nil, 2))
+	runner, err := NewRunner(RunnerConfig{
+		AppID:           12345,
+		AppHash:         "0123456789abcdef",
+		SessionStorage:  sess,
+		PeerStorage:     ps,
+		PeerCache:       pc,
+		UpdateStorage:   us,
+		UpdateHandler:   handler,
+		MaxChannelDiffs: 6,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	mgr := updates.New(NewUpdatesConfig(handler, us, runner.PeersManager(), 6))
 
 	// Pre-Run update must be dropped by BeforeRunDrop (not passed to handler).
 	if err := mgr.Handle(ctx, &tg.UpdateShortMessage{ID: 1, Message: "pre-run", Pts: 11, PtsCount: 1, Date: 101}); err != nil {
@@ -153,16 +182,24 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 		t.Fatalf("BeforeRunDrop leaked pre-Run update to handler: handled=%d", handled.Load())
 	}
 
-	// Start Manager.Run; send an update that triggers StopOnApplyError: true.
+	// Start Manager.Run and wait deterministically via OnStart before injecting failure.
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
+	started := make(chan struct{})
 	runErrCh := make(chan error, 1)
 	go func() {
-		runErrCh <- mgr.Run(runCtx, api, uid, updates.AuthOptions{Forget: false})
+		runErrCh <- mgr.Run(runCtx, api, uid, updates.AuthOptions{
+			Forget:  false,
+			OnStart: func(_ context.Context) { close(started) },
+		})
 	}()
 
-	// Give Run a moment to complete startup getDifference and enter active loop.
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial Manager.Run OnStart")
+	}
+
 	_ = mgr.Handle(ctx, &tg.UpdateShortMessage{ID: 2, Message: "fail-once", Pts: 11, PtsCount: 1, Date: 102})
 
 	select {
@@ -181,22 +218,37 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 		t.Fatalf("expected checkpoint to stay at Pts=10, got (%+v, %v, %v)", st, found, err)
 	}
 
-	// Restart with Forget: false and handler succeeding; cancel cleanly.
+	// Restart via Runner.RestartUpdates (preserving PeersManager, MaxChannelDiffs, BeforeRunDrop, StopOnApplyError, Forget: false).
 	applyErr.Store(false)
 	restartCtx, restartCancel := context.WithCancel(ctx)
+	defer restartCancel()
+	restarted := make(chan struct{})
 	restartErrCh := make(chan error, 1)
 	go func() {
-		restartErrCh <- RestartUpdatesRun(restartCtx, api, uid, false, handler, us, nil)
+		restartErrCh <- runner.RestartUpdates(restartCtx, api, uid, false, func(_ context.Context) {
+			close(restarted)
+		})
 	}()
 
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RestartUpdates OnStart")
+	}
+
+	// Verify persistent channel access hash remains intact in peerstore after restart.
+	v, ok, err := ps.Find(ctx, peers.Key{Prefix: "channel_", ID: 9001})
+	if err != nil || !ok || v.AccessHash != 555666 {
+		t.Fatalf("expected persistent channel access hash 555666 after restart, got (%+v, %v, %v)", v, ok, err)
+	}
+
 	restartCancel()
 	select {
 	case err := <-restartErrCh:
 		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("RestartUpdatesRun unexpected error: %v", err)
+			t.Fatalf("RestartUpdates unexpected error: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for RestartUpdatesRun cancellation")
+		t.Fatal("timed out waiting for RestartUpdates cancellation")
 	}
 }
