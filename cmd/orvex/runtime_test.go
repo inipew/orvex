@@ -383,7 +383,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, runner, func() {}, runDone, func() managedDispatcher { return disp }, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, runner, func() {}, runDone, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want DeadlineExceeded", err)
 		}
@@ -414,7 +414,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, runner, func() {}, neverExits, func() managedDispatcher { return disp }, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, runner, func() {}, neverExits, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want DeadlineExceeded", err)
 		}
@@ -445,7 +445,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			},
 		}
 
-		err := orderedShutdown(shutCtx, nil, nil, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, nil, nil, nil, nil, func() managedDispatcher { return disp }, tracker, pools, nil, true)
 		if !errors.Is(err, runtime.ErrShutdownTimeout) {
 			t.Fatalf("err = %v, want ErrShutdownTimeout", err)
 		}
@@ -468,7 +468,7 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			tasks:   []runtime.TaskInfo{{ID: 1, Name: "bg-job"}},
 		}
 
-		err := orderedShutdown(shutCtx, nil, nil, nil, nil, tracker, pools, nil, true)
+		err := orderedShutdown(shutCtx, nil, nil, nil, nil, nil, nil, tracker, pools, nil, true)
 		if !errors.Is(err, trackerErr) {
 			t.Fatalf("err = %v, want %v", err, trackerErr)
 		}
@@ -476,9 +476,33 @@ func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
 			t.Fatalf("pools.Writer was closed prematurely: %v", pingErr)
 		}
 	})
+
+	t.Run("C-12 concurrent repeated shutdown coordinator runs once", func(t *testing.T) {
+		var sc shutdownCoordinator
+		var calls atomic.Int32
+		wantErr := errors.New("shutdown err")
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := sc.run(func() error {
+					calls.Add(1)
+					return wantErr
+				})
+				if !errors.Is(err, wantErr) {
+					t.Errorf("sc.run = %v, want %v", err, wantErr)
+				}
+			}()
+		}
+		wg.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("shutdownCoordinator executed %d times, want 1", got)
+		}
+	})
 }
 
-func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T) {
+func TestRunProductionShutdownDuringOnAuthenticatedWaitsAndOrdersClose(t *testing.T) {
 	deps, _ := makeTestDeps(t, 2*time.Second)
 	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
 
@@ -510,17 +534,13 @@ func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T
 		}, nil
 	}
 
-	deps.newTracker = func(cfg runtime.TaskTrackerConfig) (managedTracker, error) {
-		tr, err := runtime.NewTaskTracker(cfg)
-		if err != nil {
-			return nil, err
-		}
+	deps.wrapTracker = func(tr managedTracker) managedTracker {
 		return &stubTracker{
 			closeFn: func(ctx context.Context) error {
 				record("tracker_close")
 				return tr.Close(ctx)
 			},
-		}, nil
+		}
 	}
 
 	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
@@ -587,21 +607,21 @@ func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T
 	}
 }
 
-func TestRunProductionJoinTimeoutWithLateOnAuthenticatedClosesDispatcher(t *testing.T) {
+func TestRunProductionHookTimeoutSkipsTaskTrackerAndSQLiteClose(t *testing.T) {
 	deps, _ := makeTestDeps(t, 40*time.Millisecond)
 	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
 
 	inNewDispatcher := make(chan struct{})
-	trackerClosedCh := make(chan struct{})
+	releaseHook := make(chan struct{})
 	hookFinished := make(chan struct{})
 
 	var realDisp *runtime.Dispatcher
 	var dispClosed atomic.Bool
+	var trackerClosed atomic.Bool
+
 	deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
 		close(inNewDispatcher)
-		// Wait until orderedShutdown has already timed out joining Runner.Run,
-		// called takeDispatcherForShutdown(), and closed TaskTracker.
-		<-trackerClosedCh
+		<-releaseHook
 		d, err := runtime.NewDispatcher(cfg)
 		if err != nil {
 			return nil, err
@@ -613,17 +633,13 @@ func TestRunProductionJoinTimeoutWithLateOnAuthenticatedClosesDispatcher(t *test
 		}, nil
 	}
 
-	deps.newTracker = func(cfg runtime.TaskTrackerConfig) (managedTracker, error) {
-		tr, err := runtime.NewTaskTracker(cfg)
-		if err != nil {
-			return nil, err
-		}
+	deps.wrapTracker = func(tr managedTracker) managedTracker {
 		return &stubTracker{
 			closeFn: func(ctx context.Context) error {
-				defer close(trackerClosedCh)
+				trackerClosed.Store(true)
 				return tr.Close(ctx)
 			},
-		}, nil
+		}
 	}
 
 	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
@@ -650,19 +666,25 @@ func TestRunProductionJoinTimeoutWithLateOnAuthenticatedClosesDispatcher(t *test
 		t.Fatal("timed out waiting to enter newDispatcher")
 	}
 
-	// Cancel to enter orderedShutdown; Runner.Run will time out joining because
-	// newDispatcher is waiting on trackerClosedCh.
+	// Trigger shutdown while hook is held beyond ShutdownTimeout.
 	cancel()
 
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("runProductionWithDeps = %v, want DeadlineExceeded on join timeout", err)
+			t.Fatalf("runProductionWithDeps = %v, want DeadlineExceeded on hook timeout", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for orderedShutdown join timeout")
+		t.Fatal("timed out waiting for orderedShutdown hook timeout")
 	}
 
+	// TaskTracker must NOT have been closed while the OnAuthenticated hook was active.
+	if trackerClosed.Load() {
+		t.Fatal("TaskTracker.Close must not run while in-flight OnAuthenticated hook is still active")
+	}
+
+	// Release the late hook and verify it cleans up its unpublished Dispatcher.
+	close(releaseHook)
 	select {
 	case <-hookFinished:
 	case <-time.After(2 * time.Second):
@@ -673,7 +695,174 @@ func TestRunProductionJoinTimeoutWithLateOnAuthenticatedClosesDispatcher(t *test
 		t.Fatal("expected late Dispatcher to be constructed")
 	}
 	if !dispClosed.Load() || realDisp.IsAccepting() {
-		t.Fatalf("late Dispatcher published after join timeout must still be closed (closed=%v, accepting=%v)",
+		t.Fatalf("late Dispatcher published after hook timeout must still be closed (closed=%v, accepting=%v)",
 			dispClosed.Load(), realDisp.IsAccepting())
 	}
+}
+
+type failingStartDispatcher struct {
+	inner   managedDispatcher
+	onClose func()
+	err     error
+}
+
+func (f *failingStartDispatcher) Start() error { return f.err }
+func (f *failingStartDispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
+	return f.inner.Handle(ctx, u)
+}
+func (f *failingStartDispatcher) Close(ctx context.Context) error {
+	if f.onClose != nil {
+		f.onClose()
+	}
+	return f.inner.Close(ctx)
+}
+
+func TestRunProductionAuthDispatcherFailureAndPreCallbackShutdown(t *testing.T) {
+	t.Run("C-02 duplicate OnAuthenticated rejected", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+
+		var secondErr error
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+					if err := rCfg.OnAuthenticated(runCtx, 100, false); err != nil {
+						return err
+					}
+					secondErr = rCfg.OnAuthenticated(runCtx, 100, false)
+					return secondErr
+				},
+			}, nil
+		}
+
+		err := runProductionWithDeps(context.Background(), deps)
+		if err == nil || secondErr == nil {
+			t.Fatalf("expected duplicate OnAuthenticated error, got (%v, %v)", err, secondErr)
+		}
+	})
+
+	t.Run("C-03 auth failure cleans up without creating Dispatcher", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		dispCalled := false
+		deps.newDispatcher = func(runtime.DispatcherConfig) (managedDispatcher, error) {
+			dispCalled = true
+			return nil, errors.New("should not be called")
+		}
+		authErr := errors.New("auth failed")
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(context.Context, tgadapter.RunnerConfig) error {
+					return authErr
+				},
+			}, nil
+		}
+
+		err := runProductionWithDeps(context.Background(), deps)
+		if !errors.Is(err, authErr) || dispCalled {
+			t.Fatalf("err=%v dispCalled=%v, want %v and false", err, dispCalled, authErr)
+		}
+	})
+
+	t.Run("C-04 Dispatcher creation failure stops Runner and cleans up", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+		createErr := errors.New("dispatcher create failed")
+		deps.newDispatcher = func(runtime.DispatcherConfig) (managedDispatcher, error) {
+			return nil, createErr
+		}
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+					return rCfg.OnAuthenticated(runCtx, 100, false)
+				},
+			}, nil
+		}
+
+		err := runProductionWithDeps(context.Background(), deps)
+		if !errors.Is(err, createErr) {
+			t.Fatalf("err = %v, want %v", err, createErr)
+		}
+	})
+
+	t.Run("C-05 Dispatcher Start failure closes unpublished Dispatcher", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+		startErr := errors.New("dispatcher start failed")
+		var dispClosed atomic.Bool
+		deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
+			d, err := runtime.NewDispatcher(cfg)
+			if err != nil {
+				return nil, err
+			}
+			return &failingStartDispatcher{
+				inner:   d,
+				onClose: func() { dispClosed.Store(true) },
+				err:     startErr,
+			}, nil
+		}
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+					return rCfg.OnAuthenticated(runCtx, 100, false)
+				},
+			}, nil
+		}
+
+		err := runProductionWithDeps(context.Background(), deps)
+		if !errors.Is(err, startErr) || !dispClosed.Load() {
+			t.Fatalf("err=%v dispClosed=%v, want %v and true", err, dispClosed.Load(), startErr)
+		}
+	})
+
+	t.Run("C-06 shutdown before callback rejects OnAuthenticated without creating Dispatcher", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		dispCalled := false
+		deps.newDispatcher = func(runtime.DispatcherConfig) (managedDispatcher, error) {
+			dispCalled = true
+			return nil, errors.New("should not be called")
+		}
+
+		inRunner := make(chan struct{})
+		stopUpdatesEntered := make(chan struct{})
+		var hookErr error
+		hookDone := make(chan struct{})
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			return &fakeManagedRunner{
+				cfg: cfg,
+				stopFn: func(context.Context) error {
+					close(stopUpdatesEntered)
+					return nil
+				},
+				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+					close(inRunner)
+					<-stopUpdatesEntered
+					hookErr = rCfg.OnAuthenticated(runCtx, 100, false)
+					close(hookDone)
+					return hookErr
+				},
+			}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- runProductionWithDeps(ctx, deps)
+		}()
+
+		<-inRunner
+		cancel()
+		<-hookDone
+		<-done
+
+		if !errors.Is(hookErr, context.Canceled) {
+			t.Fatalf("hookErr = %v, want context.Canceled", hookErr)
+		}
+		if dispCalled {
+			t.Fatal("newDispatcher must not be called after shutdown gate is closed")
+		}
+	})
 }

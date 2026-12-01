@@ -57,7 +57,7 @@ type productionDeps struct {
 	newAuthenticator   func() (auth.UserAuthenticator, error)
 	newRunner          func(cfg tgadapter.RunnerConfig) (managedRunner, error)
 	newDispatcher      func(cfg runtime.DispatcherConfig) (managedDispatcher, error)
-	newTracker         func(cfg runtime.TaskTrackerConfig) (managedTracker, error)
+	wrapTracker        func(managedTracker) managedTracker
 	onClassAHandler    func(userID int64) runtime.TGResponderAPI
 }
 
@@ -93,6 +93,8 @@ type liveComposition struct {
 	runner          managedRunner
 	mu              sync.Mutex
 	shutdownStarted bool
+	inFlightHooks   int
+	hooksDone       chan struct{}
 	disp            managedDispatcher
 	dispatcher      atomic.Pointer[managedDispatcher]
 	newDispatcher   func(cfg runtime.DispatcherConfig) (managedDispatcher, error)
@@ -107,6 +109,60 @@ func (lc *liveComposition) handleUpdate(ctx context.Context, u tg.UpdatesClass) 
 	return (*dp).Handle(ctx, u)
 }
 
+func (lc *liveComposition) closeShutdownGate() {
+	lc.mu.Lock()
+	lc.shutdownStarted = true
+	lc.mu.Unlock()
+}
+
+func (lc *liveComposition) enterHook(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.shutdownStarted {
+		return context.Canceled
+	}
+	if lc.disp != nil {
+		return errors.New("orvex: duplicate OnAuthenticated invocation with live dispatcher")
+	}
+	lc.inFlightHooks++
+	return nil
+}
+
+func (lc *liveComposition) leaveHook() {
+	lc.mu.Lock()
+	if lc.inFlightHooks > 0 {
+		lc.inFlightHooks--
+	}
+	if lc.inFlightHooks == 0 && lc.hooksDone != nil {
+		close(lc.hooksDone)
+		lc.hooksDone = nil
+	}
+	lc.mu.Unlock()
+}
+
+func (lc *liveComposition) waitInFlightHooks(ctx context.Context) error {
+	lc.mu.Lock()
+	if lc.inFlightHooks == 0 {
+		lc.mu.Unlock()
+		return nil
+	}
+	if lc.hooksDone == nil {
+		lc.hooksDone = make(chan struct{})
+	}
+	ch := lc.hooksDone
+	lc.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (lc *liveComposition) takeDispatcherForShutdown() managedDispatcher {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
@@ -117,19 +173,10 @@ func (lc *liveComposition) takeDispatcherForShutdown() managedDispatcher {
 }
 
 func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ bool) error {
-	if err := ctx.Err(); err != nil {
+	if err := lc.enterHook(ctx); err != nil {
 		return err
 	}
-	lc.mu.Lock()
-	if lc.shutdownStarted {
-		lc.mu.Unlock()
-		return context.Canceled
-	}
-	if lc.disp != nil {
-		lc.mu.Unlock()
-		return errors.New("orvex: duplicate OnAuthenticated invocation with live dispatcher")
-	}
-	lc.mu.Unlock()
+	defer lc.leaveHook()
 
 	var api runtime.TGResponderAPI
 	if lc.apiOverride != nil {
@@ -277,15 +324,8 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 		return fmt.Errorf("init task tracker: %w", err)
 	}
 	var mTracker managedTracker = tracker
-	if deps.newTracker != nil {
-		mTracker, err = deps.newTracker(runtime.TaskTrackerConfig{
-			MaxConcurrentTasks: 16,
-			RootCtx:            context.Background(),
-			Logger:             logger,
-		})
-		if err != nil {
-			return fmt.Errorf("init managed task tracker: %w", err)
-		}
+	if deps.wrapTracker != nil {
+		mTracker = deps.wrapTracker(tracker)
 	}
 	closeTrackerOnEarlyExit := true
 	defer func() {
@@ -377,7 +417,22 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 		waitRunDone = runDone
 	}
 
-	shutErr := orderedShutdown(shutCtx, runner, cancelRun, waitRunDone, comp.takeDispatcherForShutdown, mTracker, pools, logger, signaled)
+	var shutCoord shutdownCoordinator
+	shutErr := shutCoord.run(func() error {
+		return orderedShutdown(
+			shutCtx,
+			comp.closeShutdownGate,
+			runner,
+			cancelRun,
+			waitRunDone,
+			comp.waitInFlightHooks,
+			comp.takeDispatcherForShutdown,
+			mTracker,
+			pools,
+			logger,
+			signaled,
+		)
+	})
 	if runErr != nil && !(signaled && errors.Is(runErr, context.Canceled)) {
 		if shutErr != nil {
 			return errors.Join(runErr, shutErr)
@@ -387,16 +442,36 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 	return shutErr
 }
 
-// orderedShutdown executes the authoritative Phase 3 / PRB-A shutdown sequence
+type shutdownCoordinator struct {
+	once sync.Once
+	err  error
+}
+
+func (sc *shutdownCoordinator) run(fn func() error) error {
+	sc.once.Do(func() {
+		sc.err = fn()
+	})
+	return sc.err
+}
+
+// orderedShutdown executes the authoritative 8-step PRB-C shutdown sequence
 // using one shared deadline:
 //
-//	Runner.StopUpdates -> cancel runCtx & join Runner.Run -> Dispatcher.Close ->
-//	TaskTracker.Close -> pools.Close (only if all joined) -> logger.Sync.
+//  1. Close shutdown gate
+//  2. Runner.StopUpdates
+//  3. Cancel runCtx & join Runner.Run
+//  4. Join in-flight OnAuthenticated hooks
+//  5. Dispatcher.Close
+//  6. TaskTracker.Close (only if hooks joined)
+//  7. SQLite pools.Close (only if runner, hooks, dispatcher, and tracker joined)
+//  8. logger.Sync
 func orderedShutdown(
 	shutCtx context.Context,
+	closeGate func(),
 	runner managedRunner,
 	cancelRun context.CancelFunc,
 	runDone <-chan error,
+	waitHooks func(context.Context) error,
 	getDispatcher func() managedDispatcher,
 	tracker managedTracker,
 	pools *sqlite.Pools,
@@ -405,15 +480,23 @@ func orderedShutdown(
 ) error {
 	var errs []error
 	runnerJoined := true
+	hooksJoined := true
 	dispJoined := true
 	trackerJoined := true
 
+	// 1. Close shutdown gate so no new OnAuthenticated callbacks or publications start.
+	if closeGate != nil {
+		closeGate()
+	}
+
+	// 2. Stop accepting new updates.
 	if runner != nil {
 		if err := runner.StopUpdates(shutCtx); err != nil {
 			errs = append(errs, fmt.Errorf("stop updates: %w", err))
 		}
 	}
 
+	// 3. Cancel runCtx and join Runner.Run.
 	if cancelRun != nil {
 		cancelRun()
 	}
@@ -429,8 +512,15 @@ func orderedShutdown(
 		}
 	}
 
-	// Snapshot Dispatcher ONLY after Runner.Run has joined (or join timed out) so
-	// a concurrent OnAuthenticated hook cannot publish a Dispatcher after snapshot.
+	// 4. Join any in-flight OnAuthenticated hooks bounded by shutCtx.
+	if waitHooks != nil {
+		if err := waitHooks(shutCtx); err != nil {
+			hooksJoined = false
+			errs = append(errs, fmt.Errorf("join in-flight hooks: %w", err))
+		}
+	}
+
+	// 5. Take and close Dispatcher.
 	var disp managedDispatcher
 	if getDispatcher != nil {
 		disp = getDispatcher()
@@ -442,34 +532,45 @@ func orderedShutdown(
 		}
 	}
 
+	// 6. Close TaskTracker only if in-flight hooks are no longer active.
 	if tracker != nil {
-		if err := tracker.Close(shutCtx); err != nil {
-			trackerJoined = false
-			unfinished := tracker.Snapshot()
-			if logger != nil {
-				logger.Warn("task tracker shutdown incomplete",
-					zap.Error(err),
-					zap.Int("unfinished_tasks", len(unfinished)),
-				)
+		if hooksJoined {
+			if err := tracker.Close(shutCtx); err != nil {
+				trackerJoined = false
+				unfinished := tracker.Snapshot()
+				if logger != nil {
+					logger.Warn("task tracker shutdown incomplete",
+						zap.Error(err),
+						zap.Int("unfinished_tasks", len(unfinished)),
+					)
+				}
+				errs = append(errs, fmt.Errorf("close task tracker (%d unfinished): %w", len(unfinished), err))
 			}
-			errs = append(errs, fmt.Errorf("close task tracker (%d unfinished): %w", len(unfinished), err))
+		} else {
+			trackerJoined = false
+			if logger != nil {
+				logger.Warn("skipping task tracker close while in-flight OnAuthenticated hook is still active")
+			}
 		}
 	}
 
+	// 7. Close SQLite pools only when all users have joined.
 	if pools != nil {
-		if runnerJoined && dispJoined && trackerJoined {
+		if runnerJoined && hooksJoined && dispJoined && trackerJoined {
 			if err := pools.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("close sqlite pools: %w", err))
 			}
 		} else if logger != nil {
 			logger.Error("skipping sqlite pools close because active runtime components failed to join before shutdown deadline",
 				zap.Bool("runner_joined", runnerJoined),
+				zap.Bool("hooks_joined", hooksJoined),
 				zap.Bool("dispatcher_joined", dispJoined),
 				zap.Bool("tracker_joined", trackerJoined),
 			)
 		}
 	}
 
+	// 8. Sync logger last.
 	if logger != nil {
 		_ = logger.Sync()
 	}
