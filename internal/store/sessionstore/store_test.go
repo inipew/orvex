@@ -217,6 +217,64 @@ func TestFileStoreRejectsSymlinksAndPermissiveKeyFile(t *testing.T) {
 	if _, err := LoadKeyFromFile(badKey); err == nil {
 		t.Fatal("expected error for 0644 key file, got nil")
 	}
+
+	// Symlink keyfile rejected.
+	goodKey := writeKeyFile(t, keyDir, "good.key", k1, 0o600)
+	symKey := filepath.Join(keyDir, "sym.key")
+	if err := os.Symlink(goodKey, symKey); err == nil {
+		if _, err := LoadKeyFromFile(symKey); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected for key symlink, got %v", err)
+		}
+	}
+
+	// Symlink session directory rejected.
+	realSessDir := filepath.Join(dir, "real_sess_dir")
+	_ = os.MkdirAll(realSessDir, 0o700)
+	symSessDir := filepath.Join(dir, "sym_sess_dir")
+	if err := os.Symlink(realSessDir, symSessDir); err == nil {
+		stDir, _ := NewFileStore(Options{SessionPath: filepath.Join(symSessDir, "u.session"), PrimaryKey: k1})
+		if _, err := stDir.LoadSession(ctx); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected for symlink session dir, got %v", err)
+		}
+		if err := stDir.StoreSession(ctx, []byte("x")); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected on StoreSession in symlink dir, got %v", err)
+		}
+	}
+
+	// Parent path containing a symlink rejected.
+	parentSym := filepath.Join(dir, "parent_sym")
+	if err := os.Symlink(realSessDir, parentSym); err == nil {
+		stParent, _ := NewFileStore(Options{SessionPath: filepath.Join(parentSym, "nested", "u.session"), PrimaryKey: k1})
+		if _, err := stParent.LoadSession(ctx); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected for symlink in parent path, got %v", err)
+		}
+	}
+}
+
+func TestFileStoreLoadEnforcesDirPermissions(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sess_0755")
+	sessPath := filepath.Join(sessDir, "user.session")
+	k1 := randomKey(t)
+
+	st, _ := NewFileStore(Options{SessionPath: sessPath, PrimaryKey: k1})
+	if err := st.StoreSession(ctx, []byte("data-0700")); err != nil {
+		t.Fatalf("StoreSession: %v", err)
+	}
+
+	// Loosen session directory to 0755; LoadSession must enforce 0700.
+	if err := os.Chmod(sessDir, 0o755); err != nil {
+		t.Fatalf("Chmod dir: %v", err)
+	}
+	got, err := st.LoadSession(ctx)
+	if err != nil || string(got) != "data-0700" {
+		t.Fatalf("LoadSession = (%q, %v), want ('data-0700', nil)", got, err)
+	}
+	dInfo, err := os.Stat(sessDir)
+	if err != nil || dInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected LoadSession to enforce 0700 on session dir, got %#o (err=%v)", dInfo.Mode().Perm(), err)
+	}
 }
 
 func TestFileStoreConcurrentAccess(t *testing.T) {

@@ -100,6 +100,9 @@ func LoadKeyFromFile(path string) ([]byte, error) {
 		return nil, ErrSessionKeyMissing
 	}
 	dir := filepath.Dir(path)
+	if err := checkPathNoSymlinks(dir, false); err != nil {
+		return nil, fmt.Errorf("sessionstore: key directory %q: %w", dir, err)
+	}
 	if err := checkDirNotSymlinkAndMode(dir); err != nil {
 		return nil, fmt.Errorf("sessionstore: key directory %q: %w", dir, err)
 	}
@@ -179,8 +182,24 @@ func (s *FileStore) LoadSession(ctx context.Context) ([]byte, error) {
 	s.mux.Lock()
 	defer s.mux.Unlock()
 
-	if err := checkDirNotSymlink(filepath.Dir(s.path)); err != nil && !os.IsNotExist(err) {
+	dir := filepath.Dir(s.path)
+	if err := checkPathNoSymlinks(dir, true); err != nil {
 		return nil, err
+	}
+	if dirInfo, err := os.Lstat(dir); err == nil {
+		if dirInfo.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: %s", ErrSymlinkRejected, dir)
+		}
+		if !dirInfo.IsDir() {
+			return nil, fmt.Errorf("sessionstore: %s is not a directory", dir)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("sessionstore: enforce 0700 on session directory: %w", err)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("sessionstore: stat session directory: %w", err)
 	}
 	info, err := os.Lstat(s.path)
 	if err != nil {
@@ -371,6 +390,35 @@ func computeKeyID(key []byte) [keyIDSize]byte {
 	return id
 }
 
+func checkPathNoSymlinks(p string, allowNotExist bool) error {
+	clean := filepath.Clean(p)
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return err
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	parts := strings.Split(strings.TrimPrefix(rest, string(filepath.Separator)), string(filepath.Separator))
+	cur := vol + string(filepath.Separator)
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) && allowNotExist {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", ErrSymlinkRejected, cur)
+		}
+	}
+	return nil
+}
+
 func checkDirNotSymlink(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -400,8 +448,14 @@ func checkDirNotSymlinkAndMode(dir string) error {
 }
 
 func ensureSecureDir(dir string) error {
+	if err := checkPathNoSymlinks(dir, true); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("sessionstore: mkdir %q: %w", dir, err)
+	}
+	if err := checkPathNoSymlinks(dir, false); err != nil {
+		return err
 	}
 	if err := checkDirNotSymlink(dir); err != nil {
 		return err
