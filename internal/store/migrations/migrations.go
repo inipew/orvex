@@ -74,6 +74,42 @@ CREATE TABLE IF NOT EXISTS plugin_config (
 	FOREIGN KEY (plugin_name) REFERENCES plugins(name) ON DELETE CASCADE
 );`
 
+const phase3AutomationSchemaSQL = `
+CREATE TABLE IF NOT EXISTS afk_state (
+	owner_user_id INTEGER PRIMARY KEY,
+	enabled       INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+	reason        TEXT    NOT NULL,
+	activated_at  INTEGER NOT NULL,
+	updated_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pmpermit_config (
+	owner_user_id INTEGER PRIMARY KEY,
+	enabled       INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+	max_warns     INTEGER NOT NULL CHECK (max_warns BETWEEN 1 AND 10),
+	message       TEXT    NOT NULL,
+	updated_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pmpermit_peers (
+	owner_user_id INTEGER NOT NULL,
+	peer_id       INTEGER NOT NULL,
+	status        TEXT    NOT NULL CHECK (status IN ('pending', 'approved', 'blocked')),
+	warn_count    INTEGER NOT NULL CHECK (warn_count >= 0),
+	last_warn_at  INTEGER NOT NULL,
+	expires_at    INTEGER NOT NULL,
+	updated_at    INTEGER NOT NULL,
+	PRIMARY KEY (owner_user_id, peer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pmpermit_peers_expiry
+	ON pmpermit_peers (owner_user_id, expires_at);
+CREATE TABLE IF NOT EXISTS notes (
+	owner_user_id INTEGER NOT NULL,
+	name          TEXT    NOT NULL,
+	content       TEXT    NOT NULL,
+	created_at    INTEGER NOT NULL,
+	updated_at    INTEGER NOT NULL,
+	PRIMARY KEY (owner_user_id, name)
+);`
+
 // Phase1 returns the fixed, strictly ordered SQLite migrations required by
 // Phase 1 storage adapters.
 func Phase1() []sqlite.Migration {
@@ -105,6 +141,20 @@ func Phase2() []sqlite.Migration {
 			Version: 4,
 			Name:    "create_appstore_tables",
 			SQL:     appstoreSchemaSQL,
+		},
+	)
+	return migs
+}
+
+// Phase3 returns the fixed, strictly ordered SQLite migrations required
+// through Phase 3, extending Phase2 non-destructively.
+func Phase3() []sqlite.Migration {
+	migs := Phase2()
+	migs = append(migs,
+		sqlite.Migration{
+			Version: 5,
+			Name:    "create_phase3_automation_tables",
+			SQL:     phase3AutomationSchemaSQL,
 		},
 	)
 	return migs

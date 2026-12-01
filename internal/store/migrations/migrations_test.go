@@ -108,3 +108,56 @@ func TestPhase2MigrationsUpgradeFromPhase1(t *testing.T) {
 		t.Fatal("expected CHECK constraint to reject init_completed = 2")
 	}
 }
+
+func TestPhase3MigrationsFreshAndUpgradeFromPhase2(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Fresh Phase 3 migration + idempotency.
+	poolsFresh, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "phase3_fresh.db"))
+	if err != nil {
+		t.Fatalf("OpenPools fresh: %v", err)
+	}
+	defer poolsFresh.Close()
+
+	migs3 := Phase3()
+	applied, err := sqlite.Migrate(ctx, poolsFresh.Writer, migs3)
+	if err != nil || applied != len(migs3) {
+		t.Fatalf("fresh Phase3 Migrate = (%d, %v), want (%d, nil)", applied, err, len(migs3))
+	}
+	if again, err := sqlite.Migrate(ctx, poolsFresh.Writer, migs3); err != nil || again != 0 {
+		t.Fatalf("repeat Phase3 Migrate = (%d, %v), want (0, nil)", again, err)
+	}
+
+	// 2. Non-destructive upgrade from Phase 2 preserving existing Phase 2 data.
+	poolsUpg, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "phase3_upgrade.db"))
+	if err != nil {
+		t.Fatalf("OpenPools upgrade: %v", err)
+	}
+	defer poolsUpg.Close()
+
+	if _, err := sqlite.Migrate(ctx, poolsUpg.Writer, Phase2()); err != nil {
+		t.Fatalf("Migrate Phase2: %v", err)
+	}
+	if _, err := poolsUpg.Writer.ExecContext(ctx,
+		`INSERT INTO plugins (name, enabled, updated_at) VALUES ('core', 1, 100)`,
+	); err != nil {
+		t.Fatalf("seed Phase2 plugin: %v", err)
+	}
+
+	appliedUpg, err := sqlite.Migrate(ctx, poolsUpg.Writer, Phase3())
+	if err != nil || appliedUpg != len(Phase3())-len(Phase2()) {
+		t.Fatalf("upgrade Phase3 = (%d, %v), want (%d, nil)", appliedUpg, err, len(Phase3())-len(Phase2()))
+	}
+
+	var enabled int
+	if err := poolsUpg.Reader.QueryRowContext(ctx, `SELECT enabled FROM plugins WHERE name = 'core'`).Scan(&enabled); err != nil || enabled != 1 {
+		t.Fatalf("Phase2 data lost after Phase3 upgrade: enabled=%d err=%v", enabled, err)
+	}
+
+	// CHECK constraint on pmpermit_config rejects max_warns=0.
+	if _, err := poolsUpg.Writer.ExecContext(ctx,
+		`INSERT INTO pmpermit_config (owner_user_id, enabled, max_warns, message, updated_at) VALUES (1, 1, 0, 'hi', 1)`,
+	); err == nil {
+		t.Fatal("expected CHECK constraint to reject max_warns = 0")
+	}
+}

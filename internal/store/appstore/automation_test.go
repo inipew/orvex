@@ -1,0 +1,298 @@
+package appstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/inipew/orvex/internal/store/migrations"
+	"github.com/inipew/orvex/internal/store/sqlite"
+)
+
+func openPhase3AppStore(t *testing.T) (*SQLiteStore, *sqlite.Pools) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "appstore_p3.db")
+	pools, err := sqlite.OpenPools(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenPools: %v", err)
+	}
+	t.Cleanup(func() { _ = pools.Close() })
+
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase3()); err != nil {
+		t.Fatalf("Migrate Phase3: %v", err)
+	}
+	store, err := NewSQLiteStore(pools)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	return store, pools
+}
+
+func TestAppStoreAFKLifecycleBoundsAndErrors(t *testing.T) {
+	ctx := context.Background()
+	store, pools := openPhase3AppStore(t)
+	const ownerID int64 = 101
+
+	// 1. Missing AFK row returns Enabled=false.
+	st, err := store.GetAFK(ctx, ownerID)
+	if err != nil || st.Enabled {
+		t.Fatalf("initial GetAFK = (%+v, %v), want Enabled=false", st, err)
+	}
+
+	// 2. Enable AFK, then update reason (preserves ActivatedAt), then clear atomically.
+	st, err = store.SetAFK(ctx, ownerID, "lunch", 1000)
+	if err != nil || !st.Enabled || st.Reason != "lunch" || st.ActivatedAt != 1000 {
+		t.Fatalf("SetAFK 1 = (%+v, %v)", st, err)
+	}
+	st2, err := store.SetAFK(ctx, ownerID, "meeting", 1100)
+	if err != nil || !st2.Enabled || st2.Reason != "meeting" || st2.ActivatedAt != 1000 || st2.UpdatedAt != 1100 {
+		t.Fatalf("SetAFK 2 = (%+v, %v)", st2, err)
+	}
+	cleared, err := store.ClearAFKIfEnabled(ctx, ownerID, 1200)
+	if err != nil || !cleared {
+		t.Fatalf("ClearAFKIfEnabled 1 = (%v, %v), want (true, nil)", cleared, err)
+	}
+	cleared2, err := store.ClearAFKIfEnabled(ctx, ownerID, 1201)
+	if err != nil || cleared2 {
+		t.Fatalf("ClearAFKIfEnabled 2 = (%v, %v), want (false, nil)", cleared2, err)
+	}
+
+	// 3. Reject oversized reason on write and on read of legacy/corrupt row.
+	oversized := strings.Repeat("a", MaxAFKReasonBytes+1)
+	if _, err := store.SetAFK(ctx, ownerID, oversized, 1300); !errors.Is(err, ErrAFKReasonTooLong) {
+		t.Fatalf("oversized SetAFK = %v, want ErrAFKReasonTooLong", err)
+	}
+	if _, err := pools.Writer.ExecContext(ctx,
+		`INSERT OR REPLACE INTO afk_state (owner_user_id, enabled, reason, activated_at, updated_at) VALUES (?, 1, ?, 1, 1)`,
+		ownerID, oversized,
+	); err != nil {
+		t.Fatalf("insert corrupt afk row: %v", err)
+	}
+	if _, err := store.GetAFK(ctx, ownerID); !errors.Is(err, ErrAFKReasonTooLong) {
+		t.Fatalf("corrupt GetAFK = %v, want ErrAFKReasonTooLong", err)
+	}
+
+	// 4. Context cancellation propagates error.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.GetAFK(cCtx, ownerID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled GetAFK = %v, want context.Canceled", err)
+	}
+}
+
+func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openPhase3AppStore(t)
+	const ownerID int64 = 101
+
+	// 1. Config bounds.
+	if err := store.SetPMConfig(ctx, ownerID, true, 0, "hi", 100); !errors.Is(err, ErrPMConfigInvalid) {
+		t.Fatalf("invalid max_warns = %v, want ErrPMConfigInvalid", err)
+	}
+	if err := store.SetPMConfig(ctx, ownerID, true, 2, "Please wait", 100); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+	cfg, found, err := store.GetPMConfig(ctx, ownerID)
+	if err != nil || !found || !cfg.Enabled || cfg.MaxWarns != 2 {
+		t.Fatalf("GetPMConfig = (%+v, %v, %v)", cfg, found, err)
+	}
+
+	// 2. Warning progression -> local blocked at maxWarns=2.
+	p1, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1000, time.Hour)
+	if err != nil || p1.Status != PMStatusPending || p1.WarnCount != 1 {
+		t.Fatalf("warn 1 = (%+v, %v)", p1, err)
+	}
+	p2, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1010, time.Hour)
+	if err != nil || p2.Status != PMStatusBlocked || p2.WarnCount != 2 || p2.ExpiresAt != 0 {
+		t.Fatalf("warn 2 = (%+v, %v)", p2, err)
+	}
+	// Blocked peer remains suppressed.
+	p3, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1020, time.Hour)
+	if err != nil || p3.Status != PMStatusBlocked || p3.WarnCount != 2 {
+		t.Fatalf("warn 3 on blocked = (%+v, %v)", p3, err)
+	}
+
+	// 3. Approved peer bypasses warnings until expiry; expired approval is treated as unapproved.
+	if err := store.SetPMPeerStatus(ctx, ownerID, 2002, PMStatusApproved, 1000, 10*time.Second); err != nil {
+		t.Fatalf("approve 2002: %v", err)
+	}
+	appState, err := store.RecordPMWarning(ctx, ownerID, 2002, 2, 1005, time.Hour)
+	if err != nil || appState.Status != PMStatusApproved {
+		t.Fatalf("unexpired approved = (%+v, %v)", appState, err)
+	}
+	// After expiry (1015 > 1010), GetPMPeer treats as unapproved (found=false) and RecordPMWarning warns anew.
+	if _, found, err := store.GetPMPeer(ctx, ownerID, 2002, 1015); err != nil || found {
+		t.Fatalf("expired approval GetPMPeer = (%v, %v), want found=false", found, err)
+	}
+	reWarn, err := store.RecordPMWarning(ctx, ownerID, 2002, 2, 1015, time.Hour)
+	if err != nil || reWarn.Status != PMStatusPending || reWarn.WarnCount != 1 {
+		t.Fatalf("expired approval RecordPMWarning = (%+v, %v)", reWarn, err)
+	}
+
+	// 4. DeletePMPeer (disapprove).
+	if err := store.DeletePMPeer(ctx, ownerID, 2002); err != nil {
+		t.Fatalf("DeletePMPeer: %v", err)
+	}
+	if _, found, err := store.GetPMPeer(ctx, ownerID, 2002, 1016); err != nil || found {
+		t.Fatalf("after DeletePMPeer found=%v err=%v", found, err)
+	}
+
+	// 5. Bounded pruning (<= 64 expired pending & approved rows) + 1000-row cap enforcement.
+	store2, pools2 := openPhase3AppStore(t)
+	tx, err := pools2.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	for i := 1; i <= 70; i++ {
+		stName := "pending"
+		if i%2 == 0 {
+			stName = "approved"
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at)
+			 VALUES (?, ?, ?, 1, 10, 50, 10)`,
+			ownerID, i, stName,
+		); err != nil {
+			t.Fatalf("seed expired %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+	// One RecordPMWarning prunes 64 expired rows and inserts 1 new row -> 70 - 64 + 1 = 7 rows remain.
+	if _, err := store2.RecordPMWarning(ctx, ownerID, 9999, 3, 100, time.Hour); err != nil {
+		t.Fatalf("RecordPMWarning after expired seed: %v", err)
+	}
+	var remaining int
+	if err := pools2.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM pmpermit_peers WHERE owner_user_id = ?`, ownerID).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining: %v", err)
+	}
+	if remaining != 7 {
+		t.Fatalf("remaining after bounded 64-row prune = %d, want 7", remaining)
+	}
+
+	// Fill remaining capacity up to MaxPMPeerEntriesPerOwner with non-expired blocked rows
+	// (after pruning the remaining 6 expired rows via a second warning call), then verify 1001st fails.
+	if _, err := store2.RecordPMWarning(ctx, ownerID, 9998, 3, 100, time.Hour); err != nil {
+		t.Fatalf("second RecordPMWarning to finish pruning: %v", err)
+	}
+	var nonExpired int
+	if err := pools2.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM pmpermit_peers WHERE owner_user_id = ?`, ownerID).Scan(&nonExpired); err != nil {
+		t.Fatalf("count nonExpired: %v", err)
+	}
+	tx2, _ := pools2.Writer.BeginTx(ctx, nil)
+	for i := 10000; i < 10000+MaxPMPeerEntriesPerOwner-nonExpired; i++ {
+		_, _ = tx2.ExecContext(ctx,
+			`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at)
+			 VALUES (?, ?, 'blocked', 3, 10, 0, 10)`,
+			ownerID, i,
+		)
+	}
+	_ = tx2.Commit()
+	if _, err := store2.RecordPMWarning(ctx, ownerID, 55555, 3, 100, time.Hour); !errors.Is(err, ErrPMPeerLimitExceeded) {
+		t.Fatalf("1001st peer RecordPMWarning = %v, want ErrPMPeerLimitExceeded", err)
+	}
+}
+
+func TestAppStoreNotesCRUDLimitsAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	store, pools := openPhase3AppStore(t)
+	const ownerID int64 = 101
+
+	// 1. Normalization & CRUD.
+	n, err := store.SaveNote(ctx, ownerID, "  My_Note-1 ", "hello world", 100)
+	if err != nil || n.Name != "my_note-1" || n.Content != "hello world" {
+		t.Fatalf("SaveNote = (%+v, %v)", n, err)
+	}
+	got, err := store.GetNote(ctx, ownerID, "MY_NOTE-1")
+	if err != nil || got.Content != "hello world" {
+		t.Fatalf("GetNote = (%+v, %v)", got, err)
+	}
+	// Overwrite preserves CreatedAt.
+	n2, err := store.SaveNote(ctx, ownerID, "my_note-1", "updated", 200)
+	if err != nil || n2.CreatedAt != 100 || n2.UpdatedAt != 200 {
+		t.Fatalf("overwrite SaveNote = (%+v, %v)", n2, err)
+	}
+
+	// 2. Invalid names & oversized content.
+	for _, badName := range []string{"", "bad name", "bad/name", strings.Repeat("a", MaxNoteNameBytes+1)} {
+		if _, err := store.SaveNote(ctx, ownerID, badName, "x", 100); !errors.Is(err, ErrInvalidNoteName) {
+			t.Fatalf("SaveNote(%q) = %v, want ErrInvalidNoteName", badName, err)
+		}
+	}
+	if _, err := store.SaveNote(ctx, ownerID, "big", strings.Repeat("x", MaxNoteContentBytes+1), 100); !errors.Is(err, ErrNoteContentInvalid) {
+		t.Fatalf("oversized content err = %v, want ErrNoteContentInvalid", err)
+	}
+
+	// Legacy oversized row fails closed on GetNote.
+	if _, err := pools.Writer.ExecContext(ctx,
+		`INSERT INTO notes (owner_user_id, name, content, created_at, updated_at) VALUES (?, 'corrupt', ?, 1, 1)`,
+		ownerID, strings.Repeat("z", MaxNoteContentBytes+1),
+	); err != nil {
+		t.Fatalf("insert corrupt note: %v", err)
+	}
+	if _, err := store.GetNote(ctx, ownerID, "corrupt"); !errors.Is(err, ErrNoteContentInvalid) {
+		t.Fatalf("corrupt GetNote = %v, want ErrNoteContentInvalid", err)
+	}
+	_ = store.DeleteNote(ctx, ownerID, "corrupt")
+
+	// 3. Delete & missing error.
+	if err := store.DeleteNote(ctx, ownerID, "my_note-1"); err != nil {
+		t.Fatalf("DeleteNote: %v", err)
+	}
+	if err := store.DeleteNote(ctx, ownerID, "my_note-1"); !errors.Is(err, ErrNoteNotFound) {
+		t.Fatalf("repeat DeleteNote = %v, want ErrNoteNotFound", err)
+	}
+
+	// 4. Total bytes cap (128 KiB) & count cap (100) + paginated ListNotes.
+	chunk := strings.Repeat("b", MaxNoteContentBytes)
+	for i := 0; i < 31; i++ {
+		if _, err := store.SaveNote(ctx, ownerID, fmt.Sprintf("b%02d", i), chunk, 100); err != nil {
+			t.Fatalf("SaveNote b%02d: %v", i, err)
+		}
+	}
+	// Updating existing key within budget succeeds; adding 32nd 4 KiB note exceeds 128 KiB (32*4096 + keys > 128 KiB).
+	if _, err := store.SaveNote(ctx, ownerID, "b00", chunk, 101); err != nil {
+		t.Fatalf("update b00 within budget: %v", err)
+	}
+	if _, err := store.SaveNote(ctx, ownerID, "b31", chunk, 102); !errors.Is(err, ErrNoteLimitExceeded) {
+		t.Fatalf("exceeding 128 KiB note budget = %v, want ErrNoteLimitExceeded", err)
+	}
+
+	listPage, err := store.ListNotes(ctx, ownerID, 10, 5)
+	if err != nil || len(listPage) != 10 || listPage[0].Name != "b05" {
+		t.Fatalf("ListNotes(10, 5) = (%+v, %v)", listPage, err)
+	}
+
+	// Count cap on separate owner.
+	const owner2 int64 = 202
+	for i := 0; i < MaxNotesPerOwner; i++ {
+		if _, err := store.SaveNote(ctx, owner2, fmt.Sprintf("n%03d", i), "x", 100); err != nil {
+			t.Fatalf("SaveNote n%03d: %v", i, err)
+		}
+	}
+	if _, err := store.SaveNote(ctx, owner2, "overflow", "x", 101); !errors.Is(err, ErrNoteLimitExceeded) {
+		t.Fatalf("101st note = %v, want ErrNoteLimitExceeded", err)
+	}
+
+	// 5. Concurrent -race across AFK, PM Permit, and Notes.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = store.SetAFK(ctx, 303, fmt.Sprintf("r-%d", idx), int64(idx+1))
+			_, _ = store.ClearAFKIfEnabled(ctx, 303, int64(idx+2))
+			_, _ = store.RecordPMWarning(ctx, 303, int64(500+idx%3), 3, int64(100+idx), time.Hour)
+			_, _ = store.SaveNote(ctx, 303, fmt.Sprintf("c%d", idx%4), "val", int64(100+idx))
+			_, _ = store.ListNotes(ctx, 303, 10, 0)
+		}(i)
+	}
+	wg.Wait()
+}
