@@ -16,6 +16,8 @@ var (
 	ErrSignUpDisabled = errors.New("tgadapter: account sign-up is disabled")
 	// ErrTermsRejected is returned when the operator does not explicitly accept TOS.
 	ErrTermsRejected = errors.New("tgadapter: terms of service were not accepted")
+	// ErrEmptyTermsOfService is returned when Telegram sends an empty TOS text.
+	ErrEmptyTermsOfService = errors.New("tgadapter: terms of service text is empty")
 	// ErrEmptyAuthInput is returned when a required auth prompt receives empty input.
 	ErrEmptyAuthInput = errors.New("tgadapter: empty authentication input")
 	// ErrNotATerminal is returned when interactive auth is attempted without a TTY.
@@ -111,10 +113,11 @@ func (a *InteractiveAuthenticator) AcceptTermsOfService(ctx context.Context, tos
 	if a.out == nil {
 		return errors.New("tgadapter: output writer must not be nil")
 	}
-	if tos.Text != "" {
-		if _, err := fmt.Fprintf(a.out, "\n--- Telegram Terms of Service ---\n%s\n---------------------------------\n", tos.Text); err != nil {
-			return fmt.Errorf("tgadapter: display terms of service: %w", err)
-		}
+	if strings.TrimSpace(tos.Text) == "" {
+		return ErrEmptyTermsOfService
+	}
+	if _, err := fmt.Fprintf(a.out, "\n--- Telegram Terms of Service ---\n%s\n---------------------------------\n", tos.Text); err != nil {
+		return fmt.Errorf("tgadapter: display terms of service: %w", err)
 	}
 	line, err := a.input.ReadLine(ctx, "Accept Telegram Terms of Service? [y/N]: ", false)
 	if err != nil {

@@ -91,7 +91,7 @@ func TestInteractiveAuthenticatorRejectionsAndEmptyInput(t *testing.T) {
 	if _, err := emptyAuth.Code(ctx, &tg.AuthSentCode{}); !errors.Is(err, ErrEmptyAuthInput) {
 		t.Fatalf("empty Code = %v, want ErrEmptyAuthInput", err)
 	}
-	if err := emptyAuth.AcceptTermsOfService(ctx, tg.HelpTermsOfService{}); !errors.Is(err, ErrTermsRejected) {
+	if err := emptyAuth.AcceptTermsOfService(ctx, tg.HelpTermsOfService{Text: "Terms"}); !errors.Is(err, ErrTermsRejected) {
 		t.Fatalf("empty TOS = %v, want ErrTermsRejected", err)
 	}
 
@@ -115,7 +115,7 @@ func TestInteractiveAuthenticatorRejectionsAndEmptyInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInteractiveAuthenticator: %v", err)
 	}
-	if err := noAuth.AcceptTermsOfService(ctx, tg.HelpTermsOfService{}); !errors.Is(err, ErrTermsRejected) {
+	if err := noAuth.AcceptTermsOfService(ctx, tg.HelpTermsOfService{Text: "Terms"}); !errors.Is(err, ErrTermsRejected) {
 		t.Fatalf("TOS 'no' = %v, want ErrTermsRejected", err)
 	}
 }
@@ -139,7 +139,7 @@ func TestInteractiveAuthenticatorCancellation(t *testing.T) {
 		{"Code", func(ctx context.Context) error { _, err := blockingAuth.Code(ctx, &tg.AuthSentCode{}); return err }},
 		{"Password", func(ctx context.Context) error { _, err := blockingAuth.Password(ctx); return err }},
 		{"TOS", func(ctx context.Context) error {
-			return blockingAuth.AcceptTermsOfService(ctx, tg.HelpTermsOfService{})
+			return blockingAuth.AcceptTermsOfService(ctx, tg.HelpTermsOfService{Text: "Terms"})
 		}},
 	}
 
@@ -218,5 +218,28 @@ func TestAcceptTermsOfServiceFailingWriterDoesNotPrompt(t *testing.T) {
 	}
 	if promptCalled {
 		t.Fatal("ReadLine must not be called when displaying Terms of Service fails")
+	}
+}
+
+func TestAcceptTermsOfServiceEmptyTextDoesNotPrompt(t *testing.T) {
+	promptCalled := false
+	auth, err := NewInteractiveAuthenticator(&stubPromptInput{
+		fn: func(context.Context, string, bool) (string, error) {
+			promptCalled = true
+			return "yes", nil
+		},
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("NewInteractiveAuthenticator: %v", err)
+	}
+
+	for _, text := range []string{"", "   \n\t"} {
+		err := auth.AcceptTermsOfService(context.Background(), tg.HelpTermsOfService{Text: text})
+		if !errors.Is(err, ErrEmptyTermsOfService) {
+			t.Fatalf("AcceptTermsOfService(%q) = %v, want ErrEmptyTermsOfService", text, err)
+		}
+		if promptCalled {
+			t.Fatalf("ReadLine must not be called for empty TOS text %q", text)
+		}
 	}
 }
