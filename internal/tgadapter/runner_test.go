@@ -33,7 +33,7 @@ func newTestRunnerDeps(t *testing.T) (*sessionstore.FileStore, *peerstore.SQLite
 	}
 	t.Cleanup(func() { _ = pools.Close() })
 
-	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase1()); err != nil {
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase2()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -115,9 +115,17 @@ func TestNewRunnerValidationAndConstruction(t *testing.T) {
 		t.Fatal("expected AccessHasher and UserAccessHasher wired from PeersManager")
 	}
 
-	// RestartUpdatesRun must reject nil PeersManager (no silent in-memory fallback).
-	if err := RestartUpdatesRun(context.Background(), tg.NewClient(tgmock.NewRequire(t)), 1, false, nopHandler, us, nil, 4, nil); err == nil {
-		t.Fatal("expected RestartUpdatesRun to reject nil peersMgr")
+	// Nil UpdateStorage (CheckpointStore) must be rejected.
+	if _, err := NewRunner(RunnerConfig{
+		AppID:          12345,
+		AppHash:        "0123456789abcdef",
+		SessionStorage: sess,
+		PeerStorage:    ps,
+		PeerCache:      pc,
+		UpdateStorage:  nil,
+		UpdateHandler:  nopHandler,
+	}); err == nil {
+		t.Fatal("expected error when UpdateStorage is nil")
 	}
 }
 
@@ -127,10 +135,10 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 
 	sess, ps, pc, us := newTestRunnerDeps(t)
 
-	// Seed existing checkpoint (Pts=10, Date=100, Seq=1) and persistent channel access hash.
+	// Seed existing checkpoint (Pts=10, Date=100, Seq=1) with bootstrap marker and persistent channel access hash.
 	const uid int64 = 42
-	if err := us.SetState(ctx, uid, updates.State{Pts: 10, Qts: 0, Date: 100, Seq: 1}); err != nil {
-		t.Fatalf("SetState: %v", err)
+	if err := us.CommitInitialBaseline(ctx, uid, updates.State{Pts: 10, Qts: 0, Date: 100, Seq: 1}, 100); err != nil {
+		t.Fatalf("CommitInitialBaseline: %v", err)
 	}
 	if err := ps.Save(ctx, peers.Key{Prefix: "channel_", ID: 9001}, peers.Value{AccessHash: 555666}); err != nil {
 		t.Fatalf("ps.Save: %v", err)
@@ -256,6 +264,9 @@ func TestUpdatesBeforeRunDropStopOnApplyErrorAndForgetFalseRestart(t *testing.T)
 func newTestRunnerForLifecycle(t *testing.T, handler telegram.UpdateHandler) (*Runner, *updatestore.SQLiteStorage) {
 	t.Helper()
 	sess, ps, pc, us := newTestRunnerDeps(t)
+	if err := us.CommitInitialBaseline(context.Background(), 1, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}, 100); err != nil {
+		t.Fatalf("CommitInitialBaseline(uid=1): %v", err)
+	}
 	if handler == nil {
 		handler = telegram.UpdateHandlerFunc(func(_ context.Context, _ tg.UpdatesClass) error { return nil })
 	}
@@ -285,8 +296,8 @@ func TestRunnerLifecycleTransitionsAndReadinessSeam(t *testing.T) {
 	})
 	r, us := newTestRunnerForLifecycle(t, handler)
 	const uid int64 = 77
-	if err := us.SetState(ctx, uid, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}); err != nil {
-		t.Fatalf("SetState: %v", err)
+	if err := us.CommitInitialBaseline(ctx, uid, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}, 100); err != nil {
+		t.Fatalf("CommitInitialBaseline: %v", err)
 	}
 
 	// 1. Initial state is stopped, not ready, generation 0.
@@ -648,8 +659,8 @@ func TestRunnerLifecycleConcurrentRaceSafety(t *testing.T) {
 	defer cancel()
 
 	r, us := newTestRunnerForLifecycle(t, nil)
-	if err := us.SetState(ctx, 99, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}); err != nil {
-		t.Fatalf("SetState: %v", err)
+	if err := us.CommitInitialBaseline(ctx, 99, updates.State{Pts: 1, Qts: 0, Date: 100, Seq: 1}, 100); err != nil {
+		t.Fatalf("CommitInitialBaseline: %v", err)
 	}
 
 	r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
@@ -1377,7 +1388,7 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 	const uid int64 = 5050
 	nopHandler := telegram.UpdateHandlerFunc(func(_ context.Context, _ tg.UpdatesClass) error { return nil })
 
-	// 1. Fresh DB: StartUpdatesWithBootstrap calls UpdatesGetState, commits baseline, then runs Manager.
+	// 1. Fresh DB: StartUpdates calls UpdatesGetState, commits baseline, then runs Manager.
 	t.Run("fresh_commits_baseline_before_manager_run", func(t *testing.T) {
 		_, sess, ps, pc, us := newTestRunnerPhase2Deps(t)
 
@@ -1396,7 +1407,6 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			PeerStorage:    ps,
 			PeerCache:      pc,
 			UpdateStorage:  us,
-			BootstrapStore: us,
 			UpdateHandler:  nopHandler,
 		})
 		if err != nil {
@@ -1420,15 +1430,15 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			return nil
 		}
 
-		if err := r.StartUpdatesWithBootstrap(ctx, api, uid, false, nil); err != nil {
-			t.Fatalf("StartUpdatesWithBootstrap(fresh) = %v, want nil", err)
+		if err := r.StartUpdates(ctx, api, uid, false, nil); err != nil {
+			t.Fatalf("StartUpdates(fresh) = %v, want nil", err)
 		}
 		if !runCalled.Load() {
 			t.Fatal("expected Manager.Run to be called after fresh bootstrap commit")
 		}
 	})
 
-	// 2. Existing valid DB: StartUpdatesWithBootstrap does NOT call UpdatesGetState.
+	// 2. Existing valid DB: StartUpdates does NOT call UpdatesGetState.
 	t.Run("existing_skips_remote_get_state", func(t *testing.T) {
 		_, sess, ps, pc, us := newTestRunnerPhase2Deps(t)
 		if err := us.CommitInitialBaseline(ctx, uid, updates.State{Pts: 30, Qts: 0, Date: 1700000200, Seq: 5}, 1700000201); err != nil {
@@ -1445,7 +1455,6 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			PeerStorage:    ps,
 			PeerCache:      pc,
 			UpdateStorage:  us,
-			BootstrapStore: us,
 			UpdateHandler:  nopHandler,
 		})
 		if err != nil {
@@ -1461,22 +1470,24 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			return nil
 		}
 
-		if err := r.StartUpdatesWithBootstrap(ctx, api, uid, false, nil); err != nil {
-			t.Fatalf("StartUpdatesWithBootstrap(existing) = %v, want nil", err)
+		if err := r.StartUpdates(ctx, api, uid, false, nil); err != nil {
+			t.Fatalf("StartUpdates(existing) = %v, want nil", err)
 		}
 		if !runCalled.Load() {
 			t.Fatal("expected Manager.Run to be called for valid existing state")
 		}
 	})
 
-	// 3. Fail-closed states abort BEFORE UpdatesGetState or Manager.Run can ever execute.
-	t.Run("corrupt_state_aborts_before_manager_run", func(t *testing.T) {
+	// 3. Fail-closed states abort BEFORE UpdatesGetState or Manager.Run can ever execute
+	// on BOTH StartUpdates and RestartUpdates.
+	t.Run("corrupt_state_aborts_before_manager_run_on_start_and_restart", func(t *testing.T) {
 		_, sess, ps, pc, us := newTestRunnerPhase2Deps(t)
 		// Seed orphaned update_state without bootstrap marker -> ErrCorruptBootstrapState.
 		if err := us.SetState(ctx, uid, updates.State{Pts: 99, Qts: 0, Date: 1700000300, Seq: 1}); err != nil {
 			t.Fatalf("SetState: %v", err)
 		}
 
+		// Empty tgmock: UpdatesGetState RPC must NOT be called for corrupt state.
 		api := tg.NewClient(tgmock.NewRequire(t))
 		r, err := NewRunner(RunnerConfig{
 			AppID:          12345,
@@ -1485,7 +1496,6 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			PeerStorage:    ps,
 			PeerCache:      pc,
 			UpdateStorage:  us,
-			BootstrapStore: us,
 			UpdateHandler:  nopHandler,
 		})
 		if err != nil {
@@ -1497,23 +1507,66 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			return nil
 		}
 
-		err = r.StartUpdatesWithBootstrap(ctx, api, uid, false, nil)
+		err = r.StartUpdates(ctx, api, uid, false, nil)
 		if !errors.Is(err, updatestore.ErrCorruptBootstrapState) {
-			t.Fatalf("StartUpdatesWithBootstrap(corrupt) = %v, want ErrCorruptBootstrapState", err)
+			t.Fatalf("StartUpdates(corrupt) = %v, want ErrCorruptBootstrapState", err)
 		}
 		if got := r.State(); got != StateStopped {
-			t.Fatalf("State() after fail-closed abort = %q, want %q", got, StateStopped)
+			t.Fatalf("State() after StartUpdates fail-closed abort = %q, want %q", got, StateStopped)
+		}
+
+		err = r.RestartUpdates(ctx, api, uid, false, nil)
+		if !errors.Is(err, updatestore.ErrCorruptBootstrapState) {
+			t.Fatalf("RestartUpdates(corrupt) = %v, want ErrCorruptBootstrapState", err)
+		}
+		if got := r.State(); got != StateStopped {
+			t.Fatalf("State() after RestartUpdates fail-closed abort = %q, want %q", got, StateStopped)
 		}
 	})
 
-	t.Run("nil_bootstrap_store_fails_closed", func(t *testing.T) {
-		r, _ := newTestRunnerForLifecycle(t, nopHandler)
-		r.runMgr = func(_ context.Context, _ *updates.Manager, _ updates.API, _ int64, _ updates.AuthOptions) error {
-			t.Fatal("Manager.Run must NEVER be invoked when BootstrapStore is nil")
+	// 4. RestartUpdates from fresh DB also enforces bootstrap before Manager.Run.
+	t.Run("restart_from_fresh_commits_baseline_before_manager_run", func(t *testing.T) {
+		_, sess, ps, pc, us := newTestRunnerPhase2Deps(t)
+
+		mock := tgmock.NewRequire(t)
+		mock.ExpectFunc(func(b bin.Encoder) {
+			if _, ok := b.(*tg.UpdatesGetStateRequest); !ok {
+				t.Fatalf("expected UpdatesGetStateRequest, got %T", b)
+			}
+		}).ThenResult(&tg.UpdatesState{Pts: 44, Qts: 1, Date: 1700000400, Seq: 2})
+		api := tg.NewClient(mock)
+
+		r, err := NewRunner(RunnerConfig{
+			AppID:          12345,
+			AppHash:        "0123456789abcdef",
+			SessionStorage: sess,
+			PeerStorage:    ps,
+			PeerCache:      pc,
+			UpdateStorage:  us,
+			UpdateHandler:  nopHandler,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		var runCalled atomic.Bool
+		r.runMgr = func(runCtx context.Context, _ *updates.Manager, _ updates.API, _ int64, opt updates.AuthOptions) error {
+			runCalled.Store(true)
+			got, err := us.InspectBootstrapState(runCtx, uid)
+			if err != nil || got.Status != updatestore.BootstrapExisting || got.State.Pts != 44 {
+				t.Fatalf("expected committed baseline before replacement Manager.Run, got (%+v, %v)", got, err)
+			}
+			if opt.OnStart != nil {
+				opt.OnStart(runCtx)
+			}
 			return nil
 		}
-		if err := r.StartUpdatesWithBootstrap(ctx, tg.NewClient(tgmock.NewRequire(t)), uid, false, nil); err == nil {
-			t.Fatal("expected error when BootstrapStore is nil")
+
+		if err := r.RestartUpdates(ctx, api, uid, false, nil); err != nil {
+			t.Fatalf("RestartUpdates(fresh) = %v, want nil", err)
+		}
+		if !runCalled.Load() {
+			t.Fatal("expected replacement Manager.Run to be called after fresh bootstrap commit")
 		}
 	})
 }

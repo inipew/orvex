@@ -48,12 +48,16 @@ var (
 
 type updatesRunFunc func(ctx context.Context, mgr *updates.Manager, api updates.API, userID int64, opt updates.AuthOptions) error
 
-// BootstrapStore inspects and atomically commits initial Telegram update
-// baselines before updates.Manager.Run is allowed to start.
-type BootstrapStore interface {
+// CheckpointStore unifies gotd's updates.StateStorage with ORVEX's
+// fail-closed bootstrap contract on a single storage instance so Runner and
+// updates.Manager always read and write the same checkpoint database.
+type CheckpointStore interface {
+	updates.StateStorage
 	InspectBootstrapState(ctx context.Context, userID int64) (updatestore.BootstrapAssessment, error)
 	CommitInitialBaseline(ctx context.Context, userID int64, st updates.State, nowUnix int64) error
 }
+
+var _ CheckpointStore = (*updatestore.SQLiteStorage)(nil)
 
 // RunnerConfig configures the thin gotd/td lifecycle adapter.
 type RunnerConfig struct {
@@ -62,8 +66,7 @@ type RunnerConfig struct {
 	SessionStorage   session.Storage
 	PeerStorage      peers.Storage
 	PeerCache        peers.Cache
-	UpdateStorage    updates.StateStorage
-	BootstrapStore   BootstrapStore
+	UpdateStorage    CheckpointStore
 	BootstrapTimeout time.Duration
 	UpdateHandler    telegram.UpdateHandler
 	FloodWait        *FloodWaitMW
@@ -295,31 +298,16 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("tgadapter: fetch self: %w", err)
 		}
 
-		return r.StartUpdatesWithBootstrap(ctx, r.client.API(), self.ID, self.Bot, nil)
+		return r.StartUpdates(ctx, r.client.API(), self.ID, self.Bot, nil)
 	})
 }
 
-// PrepareBootstrap enforces ORVEX's fail-closed bootstrap gate before
-// updates.Manager.Run can execute, preventing gotd's loadState from silently
-// calling UpdatesGetState on a missing or corrupt local checkpoint.
-func (r *Runner) PrepareBootstrap(ctx context.Context, api updates.API, userID int64) (updatestore.BootstrapAssessment, error) {
-	if r == nil {
-		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: runner is nil")
-	}
-	if ctx == nil {
-		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: ctx must not be nil")
-	}
-	if api == nil {
-		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: api must not be nil")
-	}
-	if userID <= 0 {
-		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: userID must be > 0")
-	}
-	if r.cfg.BootstrapStore == nil {
-		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: BootstrapStore must not be nil")
+func (r *Runner) prepareBootstrap(ctx context.Context, api updates.API, userID int64) (updatestore.BootstrapAssessment, error) {
+	if r.cfg.UpdateStorage == nil {
+		return updatestore.BootstrapAssessment{}, errors.New("tgadapter: UpdateStorage must not be nil")
 	}
 
-	assessment, err := r.cfg.BootstrapStore.InspectBootstrapState(ctx, userID)
+	assessment, err := r.cfg.UpdateStorage.InspectBootstrapState(ctx, userID)
 	if err != nil {
 		return updatestore.BootstrapAssessment{}, err
 	}
@@ -349,7 +337,7 @@ func (r *Runner) PrepareBootstrap(ctx context.Context, api updates.API, userID i
 			Date: tgState.Date,
 			Seq:  tgState.Seq,
 		}
-		if err := r.cfg.BootstrapStore.CommitInitialBaseline(ctx, userID, initial, time.Now().Unix()); err != nil {
+		if err := r.cfg.UpdateStorage.CommitInitialBaseline(ctx, userID, initial, time.Now().Unix()); err != nil {
 			return updatestore.BootstrapAssessment{}, err
 		}
 		return updatestore.BootstrapAssessment{
@@ -361,25 +349,10 @@ func (r *Runner) PrepareBootstrap(ctx context.Context, api updates.API, userID i
 	}
 }
 
-// StartUpdatesWithBootstrap executes PrepareBootstrap and only starts the
-// owned updates.Manager if local checkpoint state is verified or atomically
-// initialized.
-func (r *Runner) StartUpdatesWithBootstrap(
-	ctx context.Context,
-	api updates.API,
-	userID int64,
-	isBot bool,
-	onStart func(context.Context),
-) error {
-	if _, err := r.PrepareBootstrap(ctx, api, userID); err != nil {
-		return err
-	}
-	return r.StartUpdates(ctx, api, userID, isBot, onStart)
-}
-
-// StartUpdates transitions Runner from stopped -> starting -> initialized (at OnStart)
-// and runs an owned updates.Manager with Forget: false. Concurrent StartUpdates calls
-// are rejected deterministically with ErrRunnerBusy.
+// StartUpdates enforces ORVEX's fail-closed bootstrap gate on UpdateStorage,
+// transitions Runner from stopped -> starting -> initialized (at OnStart), and
+// runs an owned updates.Manager with Forget: false. Concurrent StartUpdates
+// calls are rejected deterministically with ErrRunnerBusy.
 func (r *Runner) StartUpdates(
 	ctx context.Context,
 	api updates.API,
@@ -387,7 +360,7 @@ func (r *Runner) StartUpdates(
 	isBot bool,
 	onStart func(context.Context),
 ) error {
-	if err := r.validateUpdatesDeps(ctx, api); err != nil {
+	if err := r.validateUpdatesDeps(ctx, api, userID); err != nil {
 		return err
 	}
 
@@ -400,7 +373,7 @@ func (r *Runner) StartUpdates(
 	runCtx, cancel, candGen, done := r.enterStartingLocked(ctx)
 	r.mu.Unlock()
 
-	return r.executeManagerRun(runCtx, cancel, mgr, candGen, done, api, userID, isBot, onStart)
+	return r.launchManagedUpdates(runCtx, cancel, mgr, candGen, done, api, userID, isBot, onStart)
 }
 
 // StopUpdates transitions an active Runner to stopping (immediately making IsReady
@@ -478,7 +451,7 @@ func (r *Runner) RestartUpdates(
 	isBot bool,
 	onStart func(context.Context),
 ) error {
-	if err := r.validateUpdatesDeps(ctx, api); err != nil {
+	if err := r.validateUpdatesDeps(ctx, api, userID); err != nil {
 		return err
 	}
 
@@ -528,7 +501,7 @@ func (r *Runner) RestartUpdates(
 	runCtx, cancel, candGen, newDone := r.enterStartingLocked(ctx)
 	r.mu.Unlock()
 
-	return r.executeManagerRun(runCtx, cancel, mgr, candGen, newDone, api, userID, isBot, onStart)
+	return r.launchManagedUpdates(runCtx, cancel, mgr, candGen, newDone, api, userID, isBot, onStart)
 }
 
 // finishRestart closes the restartDone channel while holding r.mu before
@@ -545,7 +518,7 @@ func (r *Runner) finishRestart(restartDone chan struct{}) {
 	r.restartInProgress = false
 }
 
-func (r *Runner) validateUpdatesDeps(ctx context.Context, api updates.API) error {
+func (r *Runner) validateUpdatesDeps(ctx context.Context, api updates.API, userID int64) error {
 	if r == nil {
 		return errors.New("tgadapter: runner is nil")
 	}
@@ -554,6 +527,9 @@ func (r *Runner) validateUpdatesDeps(ctx context.Context, api updates.API) error
 	}
 	if api == nil {
 		return errors.New("tgadapter: api must not be nil")
+	}
+	if userID <= 0 {
+		return errors.New("tgadapter: userID must be > 0")
 	}
 	if r.cfg.UpdateHandler == nil {
 		return errors.New("tgadapter: UpdateHandler must not be nil")
@@ -593,7 +569,11 @@ func (r *Runner) enterStartingLocked(ctx context.Context) (context.Context, cont
 	return runCtx, cancel, candGen, done
 }
 
-func (r *Runner) executeManagerRun(
+// launchManagedUpdates is the single internal entry point for all
+// Runner-owned updates.Manager executions (both StartUpdates and RestartUpdates).
+// It enforces ORVEX's fail-closed bootstrap gate before updates.Manager.Run
+// can ever execute, and guarantees cleanup on every exit path.
+func (r *Runner) launchManagedUpdates(
 	runCtx context.Context,
 	cancel context.CancelFunc,
 	mgr *updates.Manager,
@@ -620,7 +600,18 @@ func (r *Runner) executeManagerRun(
 		r.mu.Unlock()
 	}()
 
-	err := r.runMgr(runCtx, mgr, api, userID, updates.AuthOptions{
+	if _, err := r.prepareBootstrap(runCtx, api, userID); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	if r.stopRequested || r.state != StateStarting || r.nextGen != candGen {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: stop requested before manager start", ErrRunnerBusy)
+	}
+	r.mu.Unlock()
+
+	return r.runMgr(runCtx, mgr, api, userID, updates.AuthOptions{
 		IsBot:  isBot,
 		Forget: false,
 		OnStart: func(cbCtx context.Context) {
@@ -635,40 +626,5 @@ func (r *Runner) executeManagerRun(
 				onStart(cbCtx)
 			}
 		},
-	})
-	return err
-}
-
-// RestartUpdatesRun restarts an updates.Manager instance with Forget: false on
-// an already-connected API client (used after StopOnApplyError recovery).
-// It requires non-nil handler, storage, and peersMgr (no in-memory fallback).
-func RestartUpdatesRun(
-	ctx context.Context,
-	api updates.API,
-	userID int64,
-	isBot bool,
-	handler telegram.UpdateHandler,
-	storage updates.StateStorage,
-	peersMgr *peers.Manager,
-	maxChannelDiffs int,
-	onStart func(context.Context),
-) error {
-	if api == nil {
-		return errors.New("tgadapter: api must not be nil")
-	}
-	if handler == nil {
-		return errors.New("tgadapter: UpdateHandler must not be nil")
-	}
-	if storage == nil {
-		return errors.New("tgadapter: UpdateStorage must not be nil")
-	}
-	if peersMgr == nil {
-		return errors.New("tgadapter: PeersManager must not be nil")
-	}
-	mgr := updates.New(NewUpdatesConfig(handler, storage, peersMgr, maxChannelDiffs))
-	return mgr.Run(ctx, api, userID, updates.AuthOptions{
-		IsBot:   isBot,
-		Forget:  false,
-		OnStart: onStart,
 	})
 }
