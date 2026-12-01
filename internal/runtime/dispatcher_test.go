@@ -958,24 +958,43 @@ func TestDispatcherUnknownInnerUpdateClassifiedAndIgnored(t *testing.T) {
 		t.Fatalf("classifyUpdate(UpdateConfig) = %v, want ClassUnknown", got)
 	}
 
-	// Unsupported inner updates inside *tg.Updates and *tg.UpdateShort must be
-	// counted in UnknownInnerUpdates and never reach ClassAHandler or ClassB.
+	// 1. All-unknown inner updates (*tg.Updates and *tg.UpdateShort) fail closed.
 	if err := d.Handle(ctx, &tg.Updates{
 		Updates: []tg.UpdateClass{&tg.UpdateConfig{}},
-	}); err != nil {
-		t.Fatalf("Handle(*tg.Updates with UpdateConfig): %v", err)
+	}); !errors.Is(err, ErrUnknownInnerUpdate) {
+		t.Fatalf("Handle(*tg.Updates with UpdateConfig) = %v, want ErrUnknownInnerUpdate", err)
 	}
 	if err := d.Handle(ctx, &tg.UpdateShort{
 		Update: &tg.UpdateConfig{},
-	}); err != nil {
-		t.Fatalf("Handle(*tg.UpdateShort with UpdateConfig): %v", err)
+	}); !errors.Is(err, ErrUnknownInnerUpdate) {
+		t.Fatalf("Handle(*tg.UpdateShort with UpdateConfig) = %v, want ErrUnknownInnerUpdate", err)
+	}
+
+	// 2. Mixed Class A + unknown batch fails closed without invoking ClassAHandler.
+	if err := d.Handle(ctx, &tg.Updates{
+		Updates: []tg.UpdateClass{
+			newMsgUpdate(&tg.PeerUser{UserID: 1}, 1, "hello"),
+			&tg.UpdateConfig{},
+		},
+	}); !errors.Is(err, ErrUnknownInnerUpdate) {
+		t.Fatalf("Handle(mixed ClassA + unknown) = %v, want ErrUnknownInnerUpdate", err)
+	}
+
+	// 3. Mixed Class B + unknown batch fails closed without admitting ClassB.
+	if err := d.Handle(ctx, &tg.Updates{
+		Updates: []tg.UpdateClass{
+			&tg.UpdateUserTyping{UserID: 1, Action: &tg.SendMessageTypingAction{}},
+			&tg.UpdateConfig{},
+		},
+	}); !errors.Is(err, ErrUnknownInnerUpdate) {
+		t.Fatalf("Handle(mixed ClassB + unknown) = %v, want ErrUnknownInnerUpdate", err)
 	}
 
 	if classACalls.Load() != 0 {
-		t.Fatalf("ClassAHandler called %d times for unknown inner updates, want 0", classACalls.Load())
+		t.Fatalf("ClassAHandler called %d times for batches with unknown inner updates, want 0", classACalls.Load())
 	}
-	if got := d.Metrics().UnknownInnerUpdates.Load(); got != 2 {
-		t.Fatalf("UnknownInnerUpdates = %d, want 2", got)
+	if got := d.Metrics().UnknownInnerUpdates.Load(); got != 4 {
+		t.Fatalf("UnknownInnerUpdates = %d, want 4", got)
 	}
 	if d.Metrics().ClassAAdmitted.Load() != 0 || d.Metrics().ClassBAdmitted.Load() != 0 {
 		t.Fatalf("unexpected admissions: A=%d B=%d", d.Metrics().ClassAAdmitted.Load(), d.Metrics().ClassBAdmitted.Load())

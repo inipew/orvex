@@ -547,15 +547,23 @@ func (s *SQLiteStore) ListAllPluginConfigs(ctx context.Context) (map[string]map[
 	defer rows.Close()
 
 	out := make(map[string]map[string]string)
+	totalBytesByPlugin := make(map[string]int)
 	for rows.Next() {
 		var p, k, v string
 		if err := rows.Scan(&p, &k, &v); err != nil {
 			return nil, fmt.Errorf("appstore: scan plugin config: %w", err)
 		}
+		if len(k) > MaxConfigKeyBytes || len(v) > MaxConfigValueBytes {
+			return nil, fmt.Errorf("%w: plugin %q key %q", ErrConfigTooLarge, p, k)
+		}
 		m, ok := out[p]
 		if !ok {
 			m = make(map[string]string)
 			out[p] = m
+		}
+		totalBytesByPlugin[p] += len(k) + len(v)
+		if len(m)+1 > MaxConfigEntriesPerPlugin || totalBytesByPlugin[p] > MaxConfigTotalBytesPerPlugin {
+			return nil, fmt.Errorf("%w: plugin %q", ErrConfigLimitExceeded, p)
 		}
 		m[k] = v
 	}

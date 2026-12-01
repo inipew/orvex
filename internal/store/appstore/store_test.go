@@ -207,4 +207,21 @@ func TestAppStoreTotalConfigBounds(t *testing.T) {
 	if err := store.SetPluginConfig(ctx, "countbound", "overflow", "1", 101); !errors.Is(err, ErrConfigLimitExceeded) {
 		t.Fatalf("exceeding entry count err = %v, want ErrConfigLimitExceeded", err)
 	}
+
+	// 3. Legacy DB rows exceeding limits must fail ListAllPluginConfigs (no silent truncation).
+	store2, pools2 := openMigratedAppStore(t)
+	if err := store2.SetPluginEnabled(ctx, "legacy", true, 100); err != nil {
+		t.Fatalf("SetPluginEnabled legacy: %v", err)
+	}
+	for i := 0; i < MaxConfigEntriesPerPlugin+1; i++ {
+		if _, err := pools2.Writer.ExecContext(ctx,
+			`INSERT INTO plugin_config (plugin_name, key, value, updated_at) VALUES (?, ?, ?, ?)`,
+			"legacy", fmt.Sprintf("leg%d", i), "v", 100,
+		); err != nil {
+			t.Fatalf("legacy insert %d: %v", i, err)
+		}
+	}
+	if _, err := store2.ListAllPluginConfigs(ctx); !errors.Is(err, ErrConfigLimitExceeded) {
+		t.Fatalf("legacy ListAllPluginConfigs err = %v, want ErrConfigLimitExceeded", err)
+	}
 }

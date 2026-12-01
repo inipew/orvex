@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -329,5 +330,45 @@ func TestRegistryPolicyStoreRequirementAndAutoWire(t *testing.T) {
 	fStore := &failingStore{}
 	if _, err := NewRegistry(RegistryConfig{Store: fStore}); err == nil {
 		t.Fatal("expected NewRegistry to reject nil PolicyStore when Store does not implement runtime.PolicyStore")
+	}
+}
+
+func TestRegistryHydrateFailsOnLegacyOverLimitConfig(t *testing.T) {
+	ctx := context.Background()
+	store, pools, _ := openRegistryDeps(t)
+
+	reg, err := NewRegistry(RegistryConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if err := reg.Register(PluginDef{
+		Name:           "legacy",
+		DefaultEnabled: true,
+		Commands: []CommandDef{{
+			Name:    "ping",
+			Handler: func(*runtime.CommandContext) error { return nil },
+		}},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	if err := store.SetPluginEnabled(ctx, "legacy", true, 100); err != nil {
+		t.Fatalf("SetPluginEnabled: %v", err)
+	}
+	// Insert > MaxConfigEntriesPerPlugin rows directly to simulate legacy DB state.
+	for i := 0; i < appstore.MaxConfigEntriesPerPlugin+1; i++ {
+		if _, err := pools.Writer.ExecContext(ctx,
+			`INSERT INTO plugin_config (plugin_name, key, value, updated_at) VALUES (?, ?, ?, ?)`,
+			"legacy", fmt.Sprintf("k%d", i), "v", 100,
+		); err != nil {
+			t.Fatalf("insert legacy row %d: %v", i, err)
+		}
+	}
+
+	if err := reg.Hydrate(ctx); !errors.Is(err, appstore.ErrConfigLimitExceeded) {
+		t.Fatalf("Hydrate on legacy over-limit config = %v, want ErrConfigLimitExceeded", err)
+	}
+	if err := reg.ExecuteCommand(&runtime.CommandContext{Ctx: ctx, SelfID: 1, SenderID: 1, Peer: runtime.PeerKey{Kind: runtime.PeerUser, ID: 1}, Command: "ping"}); !errors.Is(err, ErrRegistryNotHydrated) {
+		t.Fatalf("expected registry to remain unhydrated after failed Hydrate, got %v", err)
 	}
 }

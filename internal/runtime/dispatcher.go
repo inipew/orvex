@@ -28,6 +28,8 @@ var (
 	ErrShutdownTimeout = errors.New("runtime: timed out waiting for workers to exit")
 	// ErrUnknownUpdatesEnvelope is returned when an unrecognized tg.UpdatesClass envelope arrives.
 	ErrUnknownUpdatesEnvelope = errors.New("runtime: unknown updates envelope type")
+	// ErrUnknownInnerUpdate is returned when an envelope contains an unrecognized inner tg.UpdateClass.
+	ErrUnknownInnerUpdate = errors.New("runtime: unknown inner update type")
 )
 
 // DispatcherMetrics exposes low-cardinality atomic counters for Dispatcher observability.
@@ -225,7 +227,8 @@ func (d *Dispatcher) processClassBLocal(item WorkItem) {
 // Handle unpacks u, classifies each update, and dispatches Class A (bounded
 // synchronous ack under one shared ClassAAckDeadline) and Class B (non-blocking shed-only).
 // Unrecognized inner updates (ClassUnknown) are counted in UnknownInnerUpdates
-// and dropped without invoking ClassAHandler or ClassB shards.
+// and fail closed with ErrUnknownInnerUpdate without invoking ClassAHandler or
+// admitting Class B items.
 //
 // Delivery semantics: if a multi-item batch fails Class A admission partway
 // through, Handle returns an error (fail-closed acknowledgment) so gotd halts
@@ -268,24 +271,26 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 		return nil
 	}
 
+	var unknownCount uint64
 	hasClassA := false
 	for _, item := range items {
-		if item.Class == ClassA {
+		switch item.Class {
+		case ClassA:
 			hasClassA = true
-			break
+		case ClassUnknown:
+			unknownCount++
 		}
 	}
+	if unknownCount > 0 {
+		d.metrics.UnknownInnerUpdates.Add(unknownCount)
+		return ErrUnknownInnerUpdate
+	}
 
-	// Pure non-ClassA batch: admit Class B (shed-only) and drop ClassUnknown.
+	// Pure Class B batch: non-blocking shed-only admission, return nil immediately.
 	if !hasClassA {
 		for _, item := range items {
-			switch item.Class {
-			case ClassB:
-				s := d.shards[item.Peer.ShardIndex(len(d.shards))]
-				_ = s.admitClassB(item, &d.metrics)
-			default:
-				d.metrics.UnknownInnerUpdates.Add(1)
-			}
+			s := d.shards[item.Peer.ShardIndex(len(d.shards))]
+			_ = s.admitClassB(item, &d.metrics)
 		}
 		return nil
 	}
@@ -295,20 +300,16 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	// halts checkpoint advancement for the batch.
 	waitChans := make([]chan error, 0, len(items))
 	for _, item := range items {
-		switch item.Class {
-		case ClassB:
-			s := d.shards[item.Peer.ShardIndex(len(d.shards))]
+		s := d.shards[item.Peer.ShardIndex(len(d.shards))]
+		if item.Class == ClassB {
 			_ = s.admitClassB(item, &d.metrics)
-		case ClassA:
-			s := d.shards[item.Peer.ShardIndex(len(d.shards))]
-			ch, err := s.admitClassA(ackCtx, item, &d.metrics)
-			if err != nil {
-				return err
-			}
-			waitChans = append(waitChans, ch)
-		default:
-			d.metrics.UnknownInnerUpdates.Add(1)
+			continue
 		}
+		ch, err := s.admitClassA(ackCtx, item, &d.metrics)
+		if err != nil {
+			return err
+		}
+		waitChans = append(waitChans, ch)
 	}
 
 	var firstErr error
