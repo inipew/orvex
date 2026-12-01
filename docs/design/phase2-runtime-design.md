@@ -1,5 +1,8 @@
 # ORVEX Phase 2 — Runtime Design Specification (`P2-DESIGN-REV-3`)
 
+> **REV-4 clarification:** Bootstrap serialization, Class B's enforceable MVP boundary, the P2-D/P2-E `TaskTracker` dependency, and Runner readiness ownership are clarified below. No R0–R6 or Phase 1 architecture decision is superseded.
+
+
 - **Status:** PROPOSED FOR INDEPENDENT REVIEW (Design Gate)
 - **Phase:** 2 — Runtime Core, Update Dispatcher, Bootstrap, Command & Plugin Substrate
 - **Repository:** `https://github.com/inipew/orvex`
@@ -149,20 +152,23 @@ A checkpoint for `user_id` is valid **if and only if** all of the following hold
 - `update_state.date > 0`
 - **Every** row in `update_channel_pts` for `user_id` has `pts >= 0`.
 
-### 5.4 Atomic Bootstrap Read & Commit Protocol (Revision G)
+### 5.4 Atomic Bootstrap Read & Commit Protocol (Revision G, clarified in REV-4)
 1. **`InspectBootstrapState(ctx, userID) (BootstrapAssessment, error)`:**
    - Opens a single consistent **read transaction** on `pools.Reader` (`BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`).
    - Queries `update_bootstrap_state`, `update_state`, and `update_channel_pts` for `user_id` within that single snapshot.
    - Evaluates the 6-row truth table and checkpoint validation rules, returning `BootstrapFresh`, `BootstrapExisting`, or a typed fail-closed error.
 2. **`CommitInitialBaseline(ctx, userID, st updates.State, nowUnix int64) error`:**
    - Validates `st` (`Pts >= 0`, `Qts >= 0`, `Seq >= 0`, `Date > 0`) **before** opening a transaction.
-   - Opens a single `pools.Writer` transaction (`BeginTx`).
-   - Re-inspects `update_bootstrap_state`, `update_state`, and `update_channel_pts` **inside** the write transaction:
-     - If any marker or checkpoint row already exists, rolls back and returns `ErrBootstrapConflict` (preventing concurrent bootstrap races).
+   - Acquires the store's dedicated `bootstrapMu` before beginning the transaction. There is exactly one `updatestore.Store` instance per process/database composition; every bootstrap baseline write passes through this instance. The mutex is held through transaction completion, so concurrent callers in this process cannot both inspect an empty checkpoint.
+   - Opens one `pools.Writer` transaction (`BeginTx`) and re-inspects `update_bootstrap_state`, `update_state`, and `update_channel_pts` inside that transaction.
+   - If any marker or checkpoint row exists, rolls back and returns `ErrBootstrapConflict`.
    - Executes:
      1. `INSERT INTO update_state (user_id, pts, qts, date, seq) VALUES (?, ?, ?, ?, ?)`
      2. `INSERT INTO update_bootstrap_state (user_id, init_completed, initialized_at) VALUES (?, 1, ?)`
-   - Commits the transaction. Any SQL/constraint failure rolls back both writes atomically; `init_completed = 1` is never durable without a valid `update_state` row.
+   - Commits before releasing `bootstrapMu`. A unique/primary-key conflict at insert is mapped to `ErrBootstrapConflict` only after confirming that a marker/checkpoint now exists. Other database errors, including `SQLITE_BUSY` or I/O errors without an existing checkpoint, remain database errors and are **not** mislabeled as bootstrap conflicts.
+   - The guarantee is process-local to the single composed store instance. Phase 2 assumes one active ORVEX process owns a database/session at a time; cross-process concurrent bootstrap is not claimed. Database uniqueness constraints remain the final integrity guard.
+   - A failure at either insert or commit rolls back both writes atomically; `init_completed = 1` is never durable without a valid `update_state` row.
+
 
 ### 5.5 Preventing Silent `gotd` Bootstrap (Revision H)
 Because `gotd`'s `updates.Manager.loadState` calls remote `UpdatesGetState` whenever `Forget == false` and local `GetState` returns `found == false`:
@@ -255,6 +261,13 @@ Because each shard has a single worker goroutine (no second Dispatcher worker po
 - **Only brief, bounded local in-memory processing.**
 Any work requiring RPCs, database access, or extended execution **must not** run as a synchronous Class B handler; it must be routed through the appropriate Class A / phase-designated mechanism rather than spawning a second worker pool in `Dispatcher`.
 
+**Enforceable MVP boundary (REV-4):**
+- Phase 2 exposes no general-purpose Class B plugin/handler registration API and passes no `tg.Client`, database handle, `TaskTracker`, service container, or general `context.Context` into Class B processing.
+- Class B processing is dispatcher-owned and allowlisted. MVP work is limited to classification, bounded counters/diagnostics, and explicitly bounded in-memory bookkeeping with fixed-size inputs/outputs. Unknown or unsupported Class B updates are shed/dropped and counted.
+- No Class B callback invokes user/plugin command code. No arbitrary closure supplied by another package is accepted as a Class B processor.
+- This is an architectural dependency boundary, not a claim that Go can prove a function will never block. Code review and package-boundary checks verify that the implementation does not import or acquire forbidden services. Test #34 verifies the narrow API/data contract and default shed behavior; it must not claim to prove absence of every possible blocking operation.
+- Later product features requiring richer processing need a separately reviewed design and must use the designated bounded background-work mechanism; they do not widen the Phase 2 Class B contract implicitly.
+
 ### 7.2 Admission Rules
 - **Class B (Non-Blocking, Shed-Only):**
   - Atomically check `classBQueued < classBMax && totalQueued < Q`.
@@ -306,6 +319,8 @@ ORVEX does **not** claim universal at-least-once delivery across all `gotd` path
   - `metric_class_a_queue_expired_total`: admitted to queue, but `ackCtx` expired before worker started handler.
   - `metric_class_a_handler_timeout_total`: handler started, `ackCtx` expired during execution.
   - `metric_class_a_handler_error_total`: handler returned a non-context application error.
+  - `metric_unexpected_updates_too_long_total`: defensive direct delivery of `tg.UpdatesTooLong` to Dispatcher.
+  - `metric_class_b_shed_total`: Class B item dropped because its bounded lane is full or its per-shard quota is reached.
 
 ---
 
@@ -354,7 +369,7 @@ ORVEX does **not** claim universal at-least-once delivery across all `gotd` path
   - `Reply(ctx context.Context, text string, opts ...ReplyOption) (int, error)`
   - `Edit(ctx context.Context, msgID int, text string, opts ...ReplyOption) (int, error)`
   - `EditOrReply(ctx context.Context, text string, opts ...ReplyOption) (int, error)` — if the triggering message is outgoing (`IsOutgoing == true`), attempts `Edit` on `MessageID`; if incoming (`IsOutgoing == false`) or if `Edit` fails with non-editable/missing-target errors (e.g., `MESSAGE_ID_INVALID`, `MESSAGE_AUTHOR_REQUIRED`), falls back to `Reply` (bounded by RPC timeout).
-  - `AutoDelete(ctx context.Context, msgID int, delay time.Duration) error` — schedules a bounded cooperative deletion after `delay` registered with `TaskTracker` (cancelled cleanly on runtime shutdown; never spawns untracked goroutines).
+  - `AutoDelete(ctx context.Context, msgID int, delay time.Duration) error` — contract reserved in P2-D; implementation is deferred to P2-E after `TaskTracker` exists. P2-D must not create a temporary goroutine/timer implementation or a second task mechanism. In P2-E it schedules bounded cooperative deletion through `TaskTracker`, cancelled cleanly on runtime shutdown; never spawns untracked goroutines.
   - `React(ctx context.Context, msgID int, emoji string) error`
 - Enforces `FloodWaitMW` / bounded RPC timeouts via `Runner`'s `tg.Client` API.
 
@@ -460,15 +475,15 @@ All Phase 2 tests must pass under `go test -race ./...` using deterministic sync
 24. `plugins.Registry` + `appstore`: persist-first ordering (simulated `appstore` failure leaves `Registry` unmodified), duplicate command rejection at registration, concurrent `EnablePlugin`/`DisablePlugin` serialization (DB and Registry never diverge), and startup hydration.
 
 ### 14.5 Additional Required Design-Gate Verification Tests (`P2-D1`–`P2-D6`)
-25. `Runner` observable lifecycle states: `Runner` does not claim `initialized` before `OnStart`, and transitions cleanly `stopped -> starting -> initialized -> stopping -> stopped`.
+25. `Runner` observable lifecycle states: `Runner` does not claim `initialized` before `OnStart`, and transitions cleanly `stopped -> starting -> initialized -> stopping -> stopped`. P2-B tests this through the Runner readiness seam/fake consumer; actual Dispatcher wiring is P2-C.
 26. Class A priority over Class B (anti-head-of-line blocking): shard filled up to `classBMax` with queued Class B items still dequeues and acks newly admitted Class A ahead of queued Class B within `ClassAAckDeadline`.
 27. Per-apply-path `StopOnApplyError` boundary: error on common sequence halts common checkpoint, while error on `foreign` updates forwarded from `channelState.applyDifference` does **not** roll back source `channel_pts` (verifies documented `gotd` boundary).
 28. `tg.UpdatesTooLong` defensive handling: direct delivery to `Dispatcher.Handle` never enters Class B shedding lane and triggers explicit control/diagnostic path.
 29. Concurrent `Dispatcher.Handle()` calls targeting the same `PeerKey`: deterministic shard mutex FIFO in admission order under `-race` with documented cross-channel concurrency boundary.
 30. `CommandContext` parser: multi-prefix longest match, quoted args, `--flag=value`, unknown flag rejection (`ErrUnknownFlag`), and duplicate flag rejection (`ErrDuplicateFlag`).
-31. `Responder`: `EditOrReply` outgoing-edit vs incoming-reply/fallback behavior, and `AutoDelete` bounded cooperative cancellation on shutdown.
+31. `Responder`: P2-D verifies `EditOrReply` outgoing-edit vs incoming-reply/fallback behavior and `React`; P2-E verifies `AutoDelete` scheduling through `TaskTracker` and bounded cooperative cancellation on shutdown.
 32. `Middleware` authorization pipeline: `#noub` chat opt-out, scope gating (`private`/`group`/`channel`/`bot`), `owner` vs `sudo` (`addsudo` + `addscmd` allowlist), and `OnlyAdmins` ordering.
-33. `Runner` `starting` gate: updates arriving while `runnerState == starting` (before `OnStart`) are rejected/dropped, while startup `getDifference` updates emitted after `OnStart` (`runnerState == initialized && dispatcherAccepting`) succeed.
+33. `Runner` `starting` gate: P2-B verifies readiness state transitions and rejection before `OnStart` through a deterministic readiness seam; P2-C verifies actual Dispatcher integration, including startup `getDifference` updates emitted after `OnStart` (`runnerState == initialized && dispatcherAccepting`) succeeds.
 34. Class B non-blocking execution contract: verifies Class B handlers perform only brief local processing and do not stall Class A without introducing a second Dispatcher worker pool.
 
 ---
