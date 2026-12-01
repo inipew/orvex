@@ -245,8 +245,10 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 		t.Fatalf("NewClassAHandler: %v", err)
 	}
 
+	nextMsgID := 0
 	sendMsg := func(fromID int64, text string, out bool) {
 		t.Helper()
+		nextMsgID++
 		w := runtime.WorkItem{
 			Class: runtime.ClassA,
 			Peer:  runtime.PeerKey{Kind: runtime.PeerUser, ID: fromID},
@@ -258,7 +260,7 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 			},
 			Update: &tg.UpdateNewMessage{
 				Message: &tg.Message{
-					ID:      1,
+					ID:      nextMsgID,
 					Out:     out,
 					PeerID:  &tg.PeerUser{UserID: fromID},
 					FromID:  &tg.PeerUser{UserID: fromID},

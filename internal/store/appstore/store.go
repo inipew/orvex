@@ -22,6 +22,10 @@ const (
 	MaxConfigEntriesPerPlugin = 64
 	// MaxConfigTotalBytesPerPlugin bounds the total key+value bytes per plugin (64 KiB).
 	MaxConfigTotalBytesPerPlugin = 64 * 1024
+	// MaxSudoUsers bounds the maximum number of persisted sudo users.
+	MaxSudoUsers = 64
+	// MaxListSudoUsersLimit bounds ListSudoUsers query materialization.
+	MaxListSudoUsersLimit = 64
 )
 
 var (
@@ -31,6 +35,8 @@ var (
 	ErrConfigTooLarge = errors.New("appstore: plugin config key or value exceeds size limit")
 	// ErrConfigLimitExceeded is returned when a plugin's config count or total byte budget is exceeded.
 	ErrConfigLimitExceeded = errors.New("appstore: plugin config entry or total byte limit exceeded")
+	// ErrSudoUserLimitExceeded is returned when sudo_users reaches MaxSudoUsers.
+	ErrSudoUserLimitExceeded = errors.New("appstore: sudo user limit exceeded")
 )
 
 var _ runtime.PolicyStore = (*SQLiteStore)(nil)
@@ -172,7 +178,7 @@ func (s *SQLiteStore) ListPluginStates(ctx context.Context) (map[string]bool, er
 	return out, nil
 }
 
-// AddSudoUser grants sudo status to userID.
+// AddSudoUser grants sudo status to userID atomically while enforcing MaxSudoUsers.
 func (s *SQLiteStore) AddSudoUser(ctx context.Context, userID int64, nowUnix int64) error {
 	if ctx == nil {
 		return errors.New("appstore: ctx must not be nil")
@@ -180,13 +186,38 @@ func (s *SQLiteStore) AddSudoUser(ctx context.Context, userID int64, nowUnix int
 	if userID <= 0 {
 		return errors.New("appstore: userID must be > 0")
 	}
-	_, err := s.pools.Writer.ExecContext(ctx,
-		`INSERT INTO sudo_users (user_id, added_at) VALUES (?, ?)
-		 ON CONFLICT(user_id) DO NOTHING`,
-		userID, nowUnix,
-	)
+
+	tx, err := s.pools.Writer.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("appstore: begin add sudo user tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM sudo_users WHERE user_id = ?`, userID).Scan(&exists)
+	if err == nil {
+		return nil // Already present; idempotent.
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("appstore: check existing sudo user: %w", err)
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sudo_users`).Scan(&count); err != nil {
+		return fmt.Errorf("appstore: count sudo users: %w", err)
+	}
+	if count >= MaxSudoUsers {
+		return ErrSudoUserLimitExceeded
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO sudo_users (user_id, added_at) VALUES (?, ?)`,
+		userID, nowUnix,
+	); err != nil {
 		return fmt.Errorf("appstore: add sudo user: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("appstore: commit add sudo user tx: %w", err)
 	}
 	return nil
 }
@@ -224,12 +255,15 @@ func (s *SQLiteStore) IsSudoUser(ctx context.Context, userID int64) (bool, error
 	return true, nil
 }
 
-// ListSudoUsers returns all sudo user IDs sorted ascending.
+// ListSudoUsers returns bounded sudo user IDs sorted ascending (at most MaxListSudoUsersLimit).
 func (s *SQLiteStore) ListSudoUsers(ctx context.Context) ([]int64, error) {
 	if ctx == nil {
 		return nil, errors.New("appstore: ctx must not be nil")
 	}
-	rows, err := s.pools.Reader.QueryContext(ctx, `SELECT user_id FROM sudo_users ORDER BY user_id`)
+	rows, err := s.pools.Reader.QueryContext(ctx,
+		`SELECT user_id FROM sudo_users ORDER BY user_id LIMIT ?`,
+		MaxListSudoUsersLimit,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("appstore: list sudo users: %w", err)
 	}

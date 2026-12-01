@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/inipew/orvex/internal/runtime"
@@ -223,5 +224,48 @@ func TestAppStoreTotalConfigBounds(t *testing.T) {
 	}
 	if _, err := store2.ListAllPluginConfigs(ctx); !errors.Is(err, ErrConfigLimitExceeded) {
 		t.Fatalf("legacy ListAllPluginConfigs err = %v, want ErrConfigLimitExceeded", err)
+	}
+}
+
+func TestAppStoreBoundedSudoUsersAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openMigratedAppStore(t)
+
+	// 1. Add up to MaxSudoUsers (64); duplicate add is idempotent; 65th fails.
+	for i := int64(1); i <= MaxSudoUsers; i++ {
+		if err := store.AddSudoUser(ctx, i, 100); err != nil {
+			t.Fatalf("AddSudoUser(%d): %v", i, err)
+		}
+	}
+	if err := store.AddSudoUser(ctx, 1, 101); err != nil {
+		t.Fatalf("idempotent duplicate AddSudoUser(1): %v", err)
+	}
+	if err := store.AddSudoUser(ctx, MaxSudoUsers+1, 102); !errors.Is(err, ErrSudoUserLimitExceeded) {
+		t.Fatalf("65th AddSudoUser = %v, want ErrSudoUserLimitExceeded", err)
+	}
+	list, err := store.ListSudoUsers(ctx)
+	if err != nil || len(list) != MaxSudoUsers {
+		t.Fatalf("ListSudoUsers len = %d, err = %v, want %d", len(list), err, MaxSudoUsers)
+	}
+
+	// 2. Concurrent additions near capacity cannot exceed MaxSudoUsers.
+	store2, _ := openMigratedAppStore(t)
+	for i := int64(1); i <= MaxSudoUsers-4; i++ {
+		if err := store2.AddSudoUser(ctx, i, 100); err != nil {
+			t.Fatalf("seed sudo %d: %v", i, err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := int64(1000); i < 1016; i++ {
+		wg.Add(1)
+		go func(uid int64) {
+			defer wg.Done()
+			_ = store2.AddSudoUser(ctx, uid, 101)
+		}(i)
+	}
+	wg.Wait()
+	finalList, err := store2.ListSudoUsers(ctx)
+	if err != nil || len(finalList) > MaxSudoUsers {
+		t.Fatalf("concurrent sudo users exceeded cap: len=%d err=%v", len(finalList), err)
 	}
 }

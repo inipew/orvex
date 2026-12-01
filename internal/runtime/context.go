@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/gotd/td/tg"
@@ -50,13 +52,26 @@ type CommandContextParams struct {
 	Logger       *zap.Logger
 }
 
-// NewCommandContext constructs a CommandContext and ensures DispatchedAt is
-// populated with a monotonic timestamp if the caller did not supply one.
+// NewCommandContext constructs a CommandContext with defensive copies of
+// mutable slices/maps and ensures DispatchedAt is populated with a monotonic
+// timestamp if the caller did not supply one.
 func NewCommandContext(p CommandContextParams) *CommandContext {
 	ts := p.DispatchedAt
 	if ts.IsZero() {
 		ts = time.Now()
 	}
+	var flagsCopy map[string]FlagValue
+	if p.Parsed.Flags != nil {
+		flagsCopy = make(map[string]FlagValue, len(p.Parsed.Flags))
+		for k, v := range p.Parsed.Flags {
+			v.Values = slices.Clone(v.Values)
+			flagsCopy[k] = v
+		}
+	}
+	entitiesCopy := p.Entities
+	entitiesCopy.Users = slices.Clone(p.Entities.Users)
+	entitiesCopy.Chats = slices.Clone(p.Entities.Chats)
+
 	return &CommandContext{
 		Ctx:          p.Ctx,
 		SelfID:       p.SelfID,
@@ -68,14 +83,27 @@ func NewCommandContext(p CommandContextParams) *CommandContext {
 		IsBotSender:  p.IsBotSender,
 		Command:      p.Parsed.Command,
 		Prefix:       p.Parsed.Prefix,
-		Args:         p.Parsed.Args,
-		Flags:        p.Parsed.Flags,
+		Args:         slices.Clone(p.Parsed.Args),
+		Flags:        flagsCopy,
 		RawText:      p.RawText,
-		Entities:     p.Entities,
+		Entities:     entitiesCopy,
 		DispatchedAt: ts,
 		Responder:    p.Responder,
 		Logger:       p.Logger,
 	}
+}
+
+// CloneFlags returns a deep copy of flags for safe downstream inspection.
+func CloneFlags(flags map[string]FlagValue) map[string]FlagValue {
+	if flags == nil {
+		return nil
+	}
+	out := maps.Clone(flags)
+	for k, v := range out {
+		v.Values = slices.Clone(v.Values)
+		out[k] = v
+	}
+	return out
 }
 
 // SenderIDFromMessage extracts the effective sender user ID from a Telegram

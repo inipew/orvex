@@ -104,20 +104,25 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 	}
 
 	// 2. Warning progression -> maxWarns=2 sends 2 warnings, 3rd triggers local blocked.
-	p1, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1000, time.Hour)
-	if err != nil || p1.Status != PMStatusPending || p1.WarnCount != 1 {
-		t.Fatalf("warn 1 = (%+v, %v)", p1, err)
+	// Also verify C2 replay idempotency (replaying same msgID does NOT increment warn_count).
+	p1, rep1, err := store.RecordPMWarning(ctx, ownerID, 2001, 10, 2, 1000, time.Hour)
+	if err != nil || rep1 || p1.Status != PMStatusPending || p1.WarnCount != 1 {
+		t.Fatalf("warn 1 = (%+v, %v, %v)", p1, rep1, err)
 	}
-	p2, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1010, time.Hour)
-	if err != nil || p2.Status != PMStatusPending || p2.WarnCount != 2 {
-		t.Fatalf("warn 2 = (%+v, %v)", p2, err)
+	p1Replay, rep1Replay, err := store.RecordPMWarning(ctx, ownerID, 2001, 10, 2, 1001, time.Hour)
+	if err != nil || !rep1Replay || p1Replay.Status != PMStatusPending || p1Replay.WarnCount != 1 {
+		t.Fatalf("warn 1 replay = (%+v, %v, %v), want replayed=true warn_count=1", p1Replay, rep1Replay, err)
 	}
-	p3, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1020, time.Hour)
+	p2, rep2, err := store.RecordPMWarning(ctx, ownerID, 2001, 11, 2, 1010, time.Hour)
+	if err != nil || rep2 || p2.Status != PMStatusPending || p2.WarnCount != 2 {
+		t.Fatalf("warn 2 = (%+v, %v, %v)", p2, rep2, err)
+	}
+	p3, _, err := store.RecordPMWarning(ctx, ownerID, 2001, 12, 2, 1020, time.Hour)
 	if err != nil || p3.Status != PMStatusBlocked || p3.WarnCount != 2 || p3.ExpiresAt != 0 {
 		t.Fatalf("warn 3 = (%+v, %v)", p3, err)
 	}
 	// Blocked peer remains suppressed.
-	p4, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1030, time.Hour)
+	p4, _, err := store.RecordPMWarning(ctx, ownerID, 2001, 13, 2, 1030, time.Hour)
 	if err != nil || p4.Status != PMStatusBlocked || p4.WarnCount != 2 {
 		t.Fatalf("warn 4 on blocked = (%+v, %v)", p4, err)
 	}
@@ -126,7 +131,7 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 	if err := store.SetPMPeerStatus(ctx, ownerID, 2002, PMStatusApproved, 1000, 10*time.Second); err != nil {
 		t.Fatalf("approve 2002: %v", err)
 	}
-	appState, err := store.RecordPMWarning(ctx, ownerID, 2002, 2, 1005, time.Hour)
+	appState, _, err := store.RecordPMWarning(ctx, ownerID, 2002, 20, 2, 1005, time.Hour)
 	if err != nil || appState.Status != PMStatusApproved {
 		t.Fatalf("unexpired approved = (%+v, %v)", appState, err)
 	}
@@ -134,7 +139,7 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 	if _, found, err := store.GetPMPeer(ctx, ownerID, 2002, 1015); err != nil || found {
 		t.Fatalf("expired approval GetPMPeer = (%v, %v), want found=false", found, err)
 	}
-	reWarn, err := store.RecordPMWarning(ctx, ownerID, 2002, 2, 1015, time.Hour)
+	reWarn, _, err := store.RecordPMWarning(ctx, ownerID, 2002, 21, 2, 1015, time.Hour)
 	if err != nil || reWarn.Status != PMStatusPending || reWarn.WarnCount != 1 {
 		t.Fatalf("expired approval RecordPMWarning = (%+v, %v)", reWarn, err)
 	}
@@ -170,7 +175,7 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 		t.Fatalf("commit seed: %v", err)
 	}
 	// One RecordPMWarning prunes 64 expired rows and inserts 1 new row -> 70 - 64 + 1 = 7 rows remain.
-	if _, err := store2.RecordPMWarning(ctx, ownerID, 9999, 3, 100, time.Hour); err != nil {
+	if _, _, err := store2.RecordPMWarning(ctx, ownerID, 9999, 1, 3, 100, time.Hour); err != nil {
 		t.Fatalf("RecordPMWarning after expired seed: %v", err)
 	}
 	var remaining int
@@ -183,7 +188,7 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 
 	// Fill remaining capacity up to MaxPMPeerEntriesPerOwner with non-expired blocked rows
 	// (after pruning the remaining 6 expired rows via a second warning call), then verify 1001st fails.
-	if _, err := store2.RecordPMWarning(ctx, ownerID, 9998, 3, 100, time.Hour); err != nil {
+	if _, _, err := store2.RecordPMWarning(ctx, ownerID, 9998, 2, 3, 100, time.Hour); err != nil {
 		t.Fatalf("second RecordPMWarning to finish pruning: %v", err)
 	}
 	var nonExpired int
@@ -206,7 +211,7 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 	if err := tx2.Commit(); err != nil {
 		t.Fatalf("commit tx2: %v", err)
 	}
-	if _, err := store2.RecordPMWarning(ctx, ownerID, 55555, 3, 100, time.Hour); !errors.Is(err, ErrPMPeerLimitExceeded) {
+	if _, _, err := store2.RecordPMWarning(ctx, ownerID, 55555, 3, 3, 100, time.Hour); !errors.Is(err, ErrPMPeerLimitExceeded) {
 		t.Fatalf("1001st peer RecordPMWarning = %v, want ErrPMPeerLimitExceeded", err)
 	}
 
@@ -231,7 +236,7 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 		if _, _, err := store2.GetPMPeer(ctx, ownerID, tc.peerID, 100); !errors.Is(err, ErrPMCorruptRecord) {
 			t.Fatalf("GetPMPeer corrupt (%s, %d) = %v, want ErrPMCorruptRecord", tc.status, tc.expiresAt, err)
 		}
-		if _, err := store2.RecordPMWarning(ctx, ownerID, tc.peerID, 3, 100, time.Hour); !errors.Is(err, ErrPMCorruptRecord) {
+		if _, _, err := store2.RecordPMWarning(ctx, ownerID, tc.peerID, 1, 3, 100, time.Hour); !errors.Is(err, ErrPMCorruptRecord) {
 			t.Fatalf("RecordPMWarning corrupt (%s, %d) = %v, want ErrPMCorruptRecord", tc.status, tc.expiresAt, err)
 		}
 	}
@@ -374,7 +379,9 @@ func TestAppStoreNotesCRUDLimitsAndConcurrency(t *testing.T) {
 			defer wg.Done()
 			_, _ = store.SetAFK(ctx, 303, fmt.Sprintf("r-%d", idx), int64(idx+1))
 			_, _ = store.ClearAFKIfEnabled(ctx, 303, int64(idx+2))
-			_, _ = store.RecordPMWarning(ctx, 303, int64(500+idx%3), 3, int64(100+idx), time.Hour)
+			_, _, _ = store.RecordPMWarning(ctx, 303, int64(500+idx%3), 100+idx, 3, int64(100+idx), time.Hour)
+			// Concurrent duplicate msgID replay against same peer must remain idempotent.
+			_, _, _ = store.RecordPMWarning(ctx, 303, 599, 9999, 3, 100, time.Hour)
 			_, _ = store.SaveNote(ctx, 303, fmt.Sprintf("c%d", idx%4), "val", int64(100+idx))
 			_, _ = store.ListNotes(ctx, 303, 10, 0)
 		}(i)

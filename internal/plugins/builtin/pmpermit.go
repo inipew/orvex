@@ -25,7 +25,7 @@ type PMPermitStore interface {
 	GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUnix int64) (appstore.PMPeerState, bool, error)
 	SetPMPeerStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.PMPeerStatus, nowUnix int64, ttl time.Duration) error
 	DeletePMPeer(ctx context.Context, ownerUserID, peerID int64) error
-	RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, maxWarns int, nowUnix int64, ttl time.Duration) (appstore.PMPeerState, error)
+	RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, msgID, maxWarns int, nowUnix int64, ttl time.Duration) (appstore.PMPeerState, bool, error)
 }
 
 // PMPermitController coordinates PM Permit commands and incoming private-message checks.
@@ -200,6 +200,7 @@ func (p *PMPermitController) replyStoreError(c *runtime.CommandContext, op strin
 func (p *PMPermitController) CheckIncomingPM(
 	ctx context.Context,
 	selfID, senderID int64,
+	msgID int,
 	isBot bool,
 	peer runtime.PeerKey,
 	getResponder func() (runtime.Responder, error),
@@ -217,7 +218,7 @@ func (p *PMPermitController) CheckIncomingPM(
 		if p.logger != nil {
 			p.logger.Warn("pmpermit sudo check failed", zap.Error(err))
 		}
-		return false, nil
+		return false, err
 	}
 	if isSudo {
 		return true, nil
@@ -228,19 +229,19 @@ func (p *PMPermitController) CheckIncomingPM(
 		if p.logger != nil {
 			p.logger.Warn("pmpermit config load failed", zap.Error(err))
 		}
-		return false, nil
+		return false, err
 	}
 	if !found || !cfg.Enabled {
 		return true, nil
 	}
 
 	nowUnix := p.nowFn().Unix()
-	st, err := p.store.RecordPMWarning(ctx, selfID, senderID, cfg.MaxWarns, nowUnix, appstore.DefaultPMPeerTTL)
+	st, _, err := p.store.RecordPMWarning(ctx, selfID, senderID, msgID, cfg.MaxWarns, nowUnix, appstore.DefaultPMPeerTTL)
 	if err != nil {
 		if p.logger != nil {
 			p.logger.Warn("pmpermit record warning failed", zap.Error(err))
 		}
-		return false, nil
+		return false, err
 	}
 
 	switch st.Status {

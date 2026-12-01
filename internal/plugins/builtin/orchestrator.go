@@ -59,7 +59,11 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 
 		senderID := runtime.SenderIDFromMessage(msg)
-		isOwner := msg.Out || (senderID == cfg.SelfID && cfg.SelfID > 0)
+		if msg.Out && cfg.SelfID > 0 {
+			// Normalize outgoing owner identity across private, group, and channel scopes.
+			senderID = cfg.SelfID
+		}
+		isOwner := senderID == cfg.SelfID && cfg.SelfID > 0
 		isBot := isBotUser(senderID, w.Entities)
 
 		cmdName := ""
@@ -105,7 +109,7 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		} else {
 			// Incoming private message: PM Permit runs BEFORE command execution or AFK.
 			if w.Peer.Kind == runtime.PeerUser && cfg.PMPermit != nil {
-				allowed, err := cfg.PMPermit.CheckIncomingPM(ctx, cfg.SelfID, senderID, isBot, w.Peer, getResponder)
+				allowed, err := cfg.PMPermit.CheckIncomingPM(ctx, cfg.SelfID, senderID, msg.ID, isBot, w.Peer, getResponder)
 				if err != nil || !allowed {
 					return err
 				}
@@ -116,6 +120,12 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 			if res, found := cfg.Registry.LookupCommand(cmdName); found {
 				parsed, err := runtime.ParseCommand(msg.Message, prefixes, res.Command.Flags)
 				if err != nil {
+					if isExpectedCommandError(err) {
+						if cfg.Logger != nil {
+							cfg.Logger.Debug("ignored expected command parse error", zap.String("command", cmdName), zap.Error(err))
+						}
+						return nil
+					}
 					return err
 				}
 				resp, err := getResponder()
@@ -139,7 +149,7 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 					Logger:       cfg.Logger,
 				})
 				err = cfg.Registry.ExecuteCommand(cmdCtx)
-				if errors.Is(err, plugins.ErrCommandNotFound) || errors.Is(err, plugins.ErrPluginDisabled) {
+				if isExpectedCommandError(err) {
 					return nil
 				}
 				return err
@@ -154,6 +164,19 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 		return nil
 	}, nil
+}
+
+func isExpectedCommandError(err error) bool {
+	return errors.Is(err, runtime.ErrUnauthorized) ||
+		errors.Is(err, runtime.ErrScopeDenied) ||
+		errors.Is(err, runtime.ErrAdminRequired) ||
+		errors.Is(err, runtime.ErrNotACommand) ||
+		errors.Is(err, runtime.ErrUnterminatedQuote) ||
+		errors.Is(err, runtime.ErrUnknownFlag) ||
+		errors.Is(err, runtime.ErrDuplicateFlag) ||
+		errors.Is(err, runtime.ErrMissingFlagValue) ||
+		errors.Is(err, plugins.ErrCommandNotFound) ||
+		errors.Is(err, plugins.ErrPluginDisabled)
 }
 
 func isMentionOrReplyToOwner(msg *tg.Message, peer runtime.PeerKey, selfID int64, afk *AFKController) bool {

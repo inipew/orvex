@@ -767,4 +767,21 @@ func TestCommandContextPreservesDispatchedAt(t *testing.T) {
 	if ctxAuto.DispatchedAt.IsZero() {
 		t.Fatal("expected NewCommandContext to populate non-zero DispatchedAt")
 	}
+
+	// C6: NewCommandContext defensively copies Args, Flags.Values, and Entities.
+	origArgs := []string{"a"}
+	origVals := []string{"v1"}
+	origFlags := map[string]FlagValue{"tag": {Values: origVals, Set: true}}
+	cCopy := NewCommandContext(CommandContextParams{
+		Ctx:      context.Background(),
+		SelfID:   1,
+		SenderID: 1,
+		Peer:     PeerKey{Kind: PeerUser, ID: 1},
+		Parsed:   ParseResult{Command: "ping", Args: origArgs, Flags: origFlags},
+	})
+	cCopy.Args[0] = "mutated"
+	cCopy.Flags["tag"].Values[0] = "mutated"
+	if origArgs[0] != "a" || origVals[0] != "v1" {
+		t.Fatalf("NewCommandContext did not isolate caller slices/maps: args=%v vals=%v", origArgs, origVals)
+	}
 }

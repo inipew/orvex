@@ -55,13 +55,14 @@ type PMConfig struct {
 
 // PMPeerState holds the durable per-peer PM Permit tracking state.
 type PMPeerState struct {
-	OwnerUserID int64
-	PeerID      int64
-	Status      PMPeerStatus
-	WarnCount   int
-	LastWarnAt  int64
-	ExpiresAt   int64
-	UpdatedAt   int64
+	OwnerUserID   int64
+	PeerID        int64
+	Status        PMPeerStatus
+	WarnCount     int
+	LastWarnAt    int64
+	LastWarnMsgID int
+	ExpiresAt     int64
+	UpdatedAt     int64
 }
 
 func isValidPMStatus(st PMPeerStatus) bool {
@@ -162,11 +163,11 @@ func (s *SQLiteStore) GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUni
 	var out PMPeerState
 	var statusStr string
 	err := s.pools.Reader.QueryRowContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND peer_id = ?`,
 		ownerUserID, peerID,
-	).Scan(&out.OwnerUserID, &out.PeerID, &statusStr, &out.WarnCount, &out.LastWarnAt, &out.ExpiresAt, &out.UpdatedAt)
+	).Scan(&out.OwnerUserID, &out.PeerID, &statusStr, &out.WarnCount, &out.LastWarnAt, &out.LastWarnMsgID, &out.ExpiresAt, &out.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PMPeerState{}, false, nil
 	}
@@ -268,14 +269,15 @@ func (s *SQLiteStore) SetPMPeerStatus(ctx context.Context, ownerUserID, peerID i
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at)
-		 VALUES (?, ?, ?, 0, 0, ?, ?)
+		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at)
+		 VALUES (?, ?, ?, 0, 0, 0, ?, ?)
 		 ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
-			status       = excluded.status,
-			warn_count   = 0,
-			last_warn_at = 0,
-			expires_at   = excluded.expires_at,
-			updated_at   = excluded.updated_at`,
+			status           = excluded.status,
+			warn_count       = 0,
+			last_warn_at     = 0,
+			last_warn_msg_id = 0,
+			expires_at       = excluded.expires_at,
+			updated_at       = excluded.updated_at`,
 		ownerUserID, peerID, string(status), expiresAt, nowUnix,
 	); err != nil {
 		return fmt.Errorf("appstore: upsert pmpermit peer: %w", err)
@@ -305,17 +307,21 @@ func (s *SQLiteStore) DeletePMPeer(ctx context.Context, ownerUserID, peerID int6
 }
 
 // RecordPMWarning atomically checks approval/block state, prunes up to 64
-// expired rows, increments warn_count for unapproved/expired-approval peers,
-// transitions to local blocked status after maxWarns warnings, and enforces MaxPMPeerEntriesPerOwner.
-func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, maxWarns int, nowUnix int64, ttl time.Duration) (PMPeerState, error) {
+// expired rows, enforces replay idempotency by msgID, increments warn_count for
+// unapproved/expired-approval peers, transitions to local blocked status after
+// maxWarns warnings, and enforces MaxPMPeerEntriesPerOwner.
+func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, msgID, maxWarns int, nowUnix int64, ttl time.Duration) (PMPeerState, bool, error) {
 	if ctx == nil {
-		return PMPeerState{}, errors.New("appstore: ctx must not be nil")
+		return PMPeerState{}, false, errors.New("appstore: ctx must not be nil")
 	}
 	if ownerUserID <= 0 || peerID <= 0 {
-		return PMPeerState{}, errors.New("appstore: ownerUserID and peerID must be > 0")
+		return PMPeerState{}, false, errors.New("appstore: ownerUserID and peerID must be > 0")
+	}
+	if msgID < 0 {
+		return PMPeerState{}, false, errors.New("appstore: msgID must be >= 0")
 	}
 	if maxWarns < MinPMMaxWarns || maxWarns > MaxPMMaxWarns {
-		return PMPeerState{}, fmt.Errorf("%w: max_warns must be in [%d, %d]", ErrPMConfigInvalid, MinPMMaxWarns, MaxPMMaxWarns)
+		return PMPeerState{}, false, fmt.Errorf("%w: max_warns must be in [%d, %d]", ErrPMConfigInvalid, MinPMMaxWarns, MaxPMMaxWarns)
 	}
 	if ttl <= 0 {
 		ttl = DefaultPMPeerTTL
@@ -323,42 +329,46 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 
 	tx, err := s.pools.Writer.BeginTx(ctx, nil)
 	if err != nil {
-		return PMPeerState{}, fmt.Errorf("appstore: begin record pm warn tx: %w", err)
+		return PMPeerState{}, false, fmt.Errorf("appstore: begin record pm warn tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := pruneExpiredPMPeersTx(ctx, tx, ownerUserID, nowUnix); err != nil {
-		return PMPeerState{}, err
+		return PMPeerState{}, false, err
 	}
 
 	var cur PMPeerState
 	var statusStr string
 	exists := true
 	err = tx.QueryRowContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND peer_id = ?`,
 		ownerUserID, peerID,
-	).Scan(&cur.OwnerUserID, &cur.PeerID, &statusStr, &cur.WarnCount, &cur.LastWarnAt, &cur.ExpiresAt, &cur.UpdatedAt)
+	).Scan(&cur.OwnerUserID, &cur.PeerID, &statusStr, &cur.WarnCount, &cur.LastWarnAt, &cur.LastWarnMsgID, &cur.ExpiresAt, &cur.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		exists = false
 	} else if err != nil {
-		return PMPeerState{}, fmt.Errorf("appstore: select pmpermit peer: %w", err)
+		return PMPeerState{}, false, fmt.Errorf("appstore: select pmpermit peer: %w", err)
 	}
 
 	if exists {
 		cur.Status = PMPeerStatus(statusStr)
 		if !isValidPMRecord(cur.Status, cur.WarnCount, cur.ExpiresAt) {
-			return PMPeerState{}, ErrPMCorruptRecord
+			return PMPeerState{}, false, ErrPMCorruptRecord
 		}
 		if cur.Status == PMStatusApproved && !isExpiredPMPeer(cur.Status, cur.ExpiresAt, nowUnix) {
-			return cur, nil
+			return cur, false, nil
 		}
 		if cur.Status == PMStatusBlocked {
-			return cur, nil
+			return cur, msgID > 0 && cur.LastWarnMsgID == msgID, nil
 		}
 		if isExpiredPMPeer(cur.Status, cur.ExpiresAt, nowUnix) {
 			cur.WarnCount = 0
+			cur.LastWarnMsgID = 0
+		} else if msgID > 0 && cur.LastWarnMsgID == msgID {
+			// Replayed update for the same incoming message: never increment warn_count again.
+			return cur, true, nil
 		}
 	} else {
 		var count int
@@ -366,10 +376,10 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 			`SELECT COUNT(*) FROM pmpermit_peers WHERE owner_user_id = ?`,
 			ownerUserID,
 		).Scan(&count); err != nil {
-			return PMPeerState{}, fmt.Errorf("appstore: count pmpermit peers: %w", err)
+			return PMPeerState{}, false, fmt.Errorf("appstore: count pmpermit peers: %w", err)
 		}
 		if count+1 > MaxPMPeerEntriesPerOwner {
-			return PMPeerState{}, ErrPMPeerLimitExceeded
+			return PMPeerState{}, false, ErrPMPeerLimitExceeded
 		}
 	}
 
@@ -381,33 +391,35 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 		nextStatus = PMStatusBlocked
 		nextExpires = 0
 	} else if nextExpires <= 0 {
-		return PMPeerState{}, fmt.Errorf("%w: invalid expiry timestamp", ErrPMConfigInvalid)
+		return PMPeerState{}, false, fmt.Errorf("%w: invalid expiry timestamp", ErrPMConfigInvalid)
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, expires_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, expires_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
-			status       = excluded.status,
-			warn_count   = excluded.warn_count,
-			last_warn_at = excluded.last_warn_at,
-			expires_at   = excluded.expires_at,
-			updated_at   = excluded.updated_at`,
-		ownerUserID, peerID, string(nextStatus), nextWarns, nowUnix, nextExpires, nowUnix,
+			status           = excluded.status,
+			warn_count       = excluded.warn_count,
+			last_warn_at     = excluded.last_warn_at,
+			last_warn_msg_id = excluded.last_warn_msg_id,
+			expires_at       = excluded.expires_at,
+			updated_at       = excluded.updated_at`,
+		ownerUserID, peerID, string(nextStatus), nextWarns, nowUnix, msgID, nextExpires, nowUnix,
 	); err != nil {
-		return PMPeerState{}, fmt.Errorf("appstore: upsert pmpermit warn: %w", err)
+		return PMPeerState{}, false, fmt.Errorf("appstore: upsert pmpermit warn: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return PMPeerState{}, fmt.Errorf("appstore: commit record pm warn tx: %w", err)
+		return PMPeerState{}, false, fmt.Errorf("appstore: commit record pm warn tx: %w", err)
 	}
 	return PMPeerState{
-		OwnerUserID: ownerUserID,
-		PeerID:      peerID,
-		Status:      nextStatus,
-		WarnCount:   nextWarns,
-		LastWarnAt:  nowUnix,
-		ExpiresAt:   nextExpires,
-		UpdatedAt:   nowUnix,
-	}, nil
+		OwnerUserID:   ownerUserID,
+		PeerID:        peerID,
+		Status:        nextStatus,
+		WarnCount:     nextWarns,
+		LastWarnAt:    nowUnix,
+		LastWarnMsgID: msgID,
+		ExpiresAt:     nextExpires,
+		UpdatedAt:     nowUnix,
+	}, false, nil
 }

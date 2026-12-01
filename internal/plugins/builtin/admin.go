@@ -12,6 +12,7 @@ import (
 
 	"github.com/inipew/orvex/internal/plugins"
 	"github.com/inipew/orvex/internal/runtime"
+	"github.com/inipew/orvex/internal/store/appstore"
 )
 
 // SudoStore is the narrow persistence contract required by the admin plugin
@@ -283,6 +284,10 @@ func handleAddOrDelSudoUser(c *runtime.CommandContext, sudoStore SudoStore) erro
 	}
 
 	if err := sudoStore.AddSudoUser(c.Ctx, uid, time.Now().Unix()); err != nil {
+		if errors.Is(err, appstore.ErrSudoUserLimitExceeded) {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "Sudo user limit exceeded.")
+			return rErr
+		}
 		if c.Logger != nil {
 			c.Logger.Warn("failed to add sudo user", zap.Error(err))
 		}
