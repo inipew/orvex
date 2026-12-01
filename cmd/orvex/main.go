@@ -26,7 +26,7 @@ type phase3Plugins struct {
 	PMPermit *builtin.PMPermitController
 }
 
-func registerPhase3Plugins(
+func registerPhase3BuiltinPlugins(
 	reg *plugins.Registry,
 	appStore *appstore.SQLiteStore,
 	atomicLvl zap.AtomicLevel,
@@ -71,7 +71,7 @@ func registerPhase3Plugins(
 	return phase3Plugins{AFK: afkCtrl, PMPermit: pmCtrl}, nil
 }
 
-func run(ctx context.Context) error {
+func runPhase3Foundation(ctx context.Context) error {
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -131,34 +131,17 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("init plugin registry: %w", err)
 	}
-	if _, err := registerPhase3Plugins(registry, appStore, atomicLvl, ring, tracker, logger); err != nil {
+	if _, err := registerPhase3BuiltinPlugins(registry, appStore, atomicLvl, ring, tracker, logger); err != nil {
 		return fmt.Errorf("register phase 3 plugins: %w", err)
 	}
 	if err := registry.Hydrate(ctx); err != nil {
 		return fmt.Errorf("hydrate plugin registry: %w", err)
 	}
 
-	disp, err := runtime.NewDispatcher(runtime.DispatcherConfig{
-		NumShards:          4,
-		ShardQueueCapacity: 16,
-		ClassAAckDeadline:  10 * time.Second,
-		Logger:             logger,
-		ClassAHandler: func(_ context.Context, _ runtime.WorkItem) error {
-			return nil
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("init dispatcher: %w", err)
-	}
-	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = disp.Close(shutCtx)
-	}()
+	// Dispatcher and Telegram update lifecycle are intentionally not started here.
+	// The live command pipeline is exercised by the tgmock acceptance test.
 
-	// Live Telegram MTProto client/auth startup remains deferred scope; Phase 3
-	// verifies the full runtime pipeline via tgadapter.Runner + tgmock acceptance tests.
-	logger.Info("orvex phase 3 runtime foundation ready",
+	logger.Info("orvex phase 3 foundation initialized",
 		zap.String("log_level", cfg.LogLevel),
 		zap.String("log_format", cfg.LogFormat),
 		zap.String("db_path", cfg.DBPath),
@@ -173,7 +156,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx); err != nil {
+	if err := runPhase3Foundation(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "orvex: %s\n", observability.SanitizeText(err.Error()))
 		os.Exit(1)
 	}
