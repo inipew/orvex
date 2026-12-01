@@ -1,0 +1,500 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/tg"
+)
+
+func newMsgUpdate(peer tg.PeerClass, id int, text string) *tg.UpdateNewMessage {
+	return &tg.UpdateNewMessage{
+		Message: &tg.Message{
+			ID:      id,
+			PeerID:  peer,
+			Message: text,
+			Date:    1700000000,
+		},
+		Pts:      id,
+		PtsCount: 1,
+	}
+}
+
+func TestDispatcherValidationAndPeerKeyIsolation(t *testing.T) {
+	if _, err := NewDispatcher(DispatcherConfig{}); err == nil {
+		t.Fatal("expected error when ClassAHandler is nil")
+	}
+	if _, err := NewDispatcher(DispatcherConfig{
+		ShardQueueCapacity: 3,
+		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+	}); err == nil {
+		t.Fatal("expected error when ShardQueueCapacity < 4")
+	}
+
+	// Peer type collision check (#15): PeerUser(42), PeerChat(42), PeerChannel(42) are distinct keys.
+	u := PeerKey{Kind: PeerUser, ID: 42}
+	c := PeerKey{Kind: PeerChat, ID: 42}
+	ch := PeerKey{Kind: PeerChannel, ID: 42}
+	if u == c || u == ch || c == ch {
+		t.Fatalf("PeerKey collision across kinds: %+v %+v %+v", u, c, ch)
+	}
+	g1 := PeerKey{Kind: PeerGlobal, ID: 1}
+	g2 := PeerKey{Kind: PeerGlobal, ID: 99}
+	if g1.ShardIndex(16) != g2.ShardIndex(16) {
+		t.Fatalf("PeerGlobal must normalize ID to 0 for shard routing")
+	}
+}
+
+func TestDispatcherBatchesEnvelopesAndOrdering(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var gotOrder []int
+	var gotEntities []EntityContext
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          4,
+		ShardQueueCapacity: 8,
+		ClassAAckDeadline:  time.Second,
+		ClassAHandler: func(_ context.Context, w WorkItem) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if upd, ok := w.Update.(*tg.UpdateNewMessage); ok {
+				gotOrder = append(gotOrder, upd.Message.(*tg.Message).ID)
+			}
+			gotEntities = append(gotEntities, w.Entities)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// #10, #12, #13, #16: Mixed batch with same-peer Class A items + Class B item + Users/Chats context.
+	user := &tg.User{ID: 101, FirstName: "Alice"}
+	chat := &tg.Chat{ID: 202, Title: "TestGroup"}
+	peer := &tg.PeerUser{UserID: 101}
+
+	batch := &tg.Updates{
+		Users: []tg.UserClass{user},
+		Chats: []tg.ChatClass{chat},
+		Date:  1700000123,
+		Seq:   55,
+		Updates: []tg.UpdateClass{
+			newMsgUpdate(peer, 1, "first"),
+			&tg.UpdateUserTyping{UserID: 101, Action: &tg.SendMessageTypingAction{}},
+			newMsgUpdate(peer, 2, "second"),
+			newMsgUpdate(peer, 3, "third"),
+		},
+	}
+
+	if err := d.Handle(ctx, batch); err != nil {
+		t.Fatalf("Handle mixed batch: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotOrder) != 3 || gotOrder[0] != 1 || gotOrder[1] != 2 || gotOrder[2] != 3 {
+		t.Fatalf("Class A same-peer order = %v, want [1 2 3]", gotOrder)
+	}
+	for i, ent := range gotEntities {
+		if len(ent.Users) != 1 || len(ent.Chats) != 1 || ent.Date != 1700000123 || ent.Seq != 55 {
+			t.Fatalf("item %d lost EntityContext: %+v", i, ent)
+		}
+	}
+
+	// #11: Pure Class B batch returns nil immediately.
+	pureB := &tg.Updates{
+		Updates: []tg.UpdateClass{
+			&tg.UpdateUserTyping{UserID: 101, Action: &tg.SendMessageTypingAction{}},
+			&tg.UpdateUserStatus{UserID: 101, Status: &tg.UserStatusOnline{}},
+		},
+	}
+	if err := d.Handle(ctx, pureB); err != nil {
+		t.Fatalf("Handle pure Class B: %v", err)
+	}
+}
+
+func TestDispatcherUpdatesTooLongControlSignal(t *testing.T) {
+	ctx := context.Background()
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          2,
+		ShardQueueCapacity: 4,
+		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// #28: UpdatesTooLong must never enter Class B shedding lane.
+	if err := d.Handle(ctx, &tg.UpdatesTooLong{}); err != nil {
+		t.Fatalf("Handle(UpdatesTooLong) = %v, want nil", err)
+	}
+	if got := d.Metrics().UnexpectedUpdatesTooLong.Load(); got != 1 {
+		t.Fatalf("UnexpectedUpdatesTooLong = %d, want 1", got)
+	}
+	if got := d.Metrics().ClassBShed.Load(); got != 0 {
+		t.Fatalf("ClassBShed = %d, want 0 (UpdatesTooLong must not shed as Class B)", got)
+	}
+	if got := d.Metrics().ClassBAdmitted.Load(); got != 0 {
+		t.Fatalf("ClassBAdmitted = %d, want 0", got)
+	}
+}
+
+func TestDispatcherClassBQuotaPriorityHeadroomAndBoundary(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Single shard with Q=4 -> classBMax = floor(0.75 * 4) = 3, Class A headroom = 1.
+	workerGate := make(chan struct{})
+	inFlightEntered := make(chan struct{})
+	var orderMu sync.Mutex
+	var execOrder []string
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  time.Second,
+		ClassAHandler: func(_ context.Context, w WorkItem) error {
+			upd := w.Update.(*tg.UpdateNewMessage)
+			msg := upd.Message.(*tg.Message)
+			if msg.Message == "hold" {
+				close(inFlightEntered)
+				<-workerGate
+			}
+			orderMu.Lock()
+			execOrder = append(execOrder, msg.Message)
+			orderMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// Occupy the single shard worker with "hold" so queues fill deterministically.
+	holdErrCh := make(chan error, 1)
+	go func() {
+		holdErrCh <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "hold"})
+	}()
+	<-inFlightEntered
+
+	// #18 & #34: Admit 4 Class B items; only 3 (classBMax) fit, 4th is shed.
+	pureB := &tg.Updates{
+		Updates: []tg.UpdateClass{
+			&tg.UpdateUserTyping{UserID: 1, Action: &tg.SendMessageTypingAction{}},
+			&tg.UpdateUserTyping{UserID: 2, Action: &tg.SendMessageTypingAction{}},
+			&tg.UpdateUserTyping{UserID: 3, Action: &tg.SendMessageTypingAction{}},
+			&tg.UpdateUserTyping{UserID: 4, Action: &tg.SendMessageTypingAction{}},
+		},
+	}
+	if err := d.Handle(ctx, pureB); err != nil {
+		t.Fatalf("Handle Class B burst: %v", err)
+	}
+	if got := d.Metrics().ClassBAdmitted.Load(); got != 3 {
+		t.Fatalf("ClassBAdmitted = %d, want 3", got)
+	}
+	if got := d.Metrics().ClassBShed.Load(); got != 1 {
+		t.Fatalf("ClassBShed = %d, want 1", got)
+	}
+
+	// #26: Even with 3 Class B items queued, Class A still admits into reserved headroom (Q - classBMax = 1)
+	// and executes BEFORE the queued Class B items due to strict priority dequeue.
+	priorityDone := make(chan error, 1)
+	go func() {
+		priorityDone <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 2, UserID: 2, Message: "priority-A"})
+	}()
+
+	// Wait until Class A is admitted into the shard before releasing workerGate.
+	for d.Metrics().ClassAAdmitted.Load() < 2 {
+		select {
+		case err := <-priorityDone:
+			t.Fatalf("priority Class A exited early: %v", err)
+		default:
+		}
+	}
+
+	close(workerGate)
+	if err := <-holdErrCh; err != nil {
+		t.Fatalf("holdErrCh: %v", err)
+	}
+	if err := <-priorityDone; err != nil {
+		t.Fatalf("priorityDone: %v", err)
+	}
+
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if len(execOrder) != 2 || execOrder[0] != "hold" || execOrder[1] != "priority-A" {
+		t.Fatalf("execOrder = %v, want [hold priority-A]", execOrder)
+	}
+}
+
+func TestDispatcherPreExecExpirationGuardAndSharedBatchDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// #19: Pre-execution expiration guard: queued Class A whose ackCtx expires before dequeue
+	// must NEVER run its handler.
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	var secondCalled atomic.Bool
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  50 * time.Millisecond,
+		ClassAHandler: func(_ context.Context, w WorkItem) error {
+			msg := w.Update.(*tg.UpdateNewMessage).Message.(*tg.Message)
+			if msg.ID == 1 {
+				close(entered)
+				<-gate
+				return nil
+			}
+			secondCalled.Store(true)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// Use a long parent context for item 1, short deadline for item 2 via cancelled ctx.
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "block"})
+	}()
+	<-entered
+
+	item2Ctx, item2Cancel := context.WithCancel(ctx)
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- d.Handle(item2Ctx, &tg.UpdateShortMessage{ID: 2, UserID: 2, Message: "expired-in-queue"})
+	}()
+
+	for d.Metrics().ClassAAdmitted.Load() < 2 {
+	}
+	item2Cancel()
+
+	if err := <-secondDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("secondDone = %v, want context.Canceled", err)
+	}
+
+	close(gate)
+	<-firstDone
+
+	if secondCalled.Load() {
+		t.Fatal("expired queued Class A handler must NEVER be invoked")
+	}
+	if got := d.Metrics().ClassAQueueExpired.Load(); got != 1 {
+		t.Fatalf("ClassAQueueExpired = %d, want 1", got)
+	}
+}
+
+func TestDispatcherSharedBatchDeadlineAndConcurrentShards(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// #14 & #17: Distinct PeerKeys execute concurrently across shards under ONE shared ClassAAckDeadline.
+	var active atomic.Int32
+	bothRunning := make(chan struct{})
+	release := make(chan struct{})
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          8,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  30 * time.Millisecond,
+		ClassAHandler: func(hCtx context.Context, _ WorkItem) error {
+			if active.Add(1) == 2 {
+				close(bothRunning)
+			}
+			select {
+			case <-release:
+				return nil
+			case <-hCtx.Done():
+				return hCtx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// Choose two peers that map to distinct shards.
+	p1 := PeerKey{Kind: PeerUser, ID: 1}
+	p2 := PeerKey{Kind: PeerChannel, ID: 2}
+	for p2.ShardIndex(8) == p1.ShardIndex(8) {
+		p2.ID++
+	}
+
+	batch := &tg.Updates{
+		Updates: []tg.UpdateClass{
+			newMsgUpdate(&tg.PeerUser{UserID: p1.ID}, 1, "a"),
+			newMsgUpdate(&tg.PeerChannel{ChannelID: p2.ID}, 2, "b"),
+		},
+	}
+
+	err = d.Handle(ctx, batch)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Handle shared deadline = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-bothRunning:
+	default:
+		t.Fatal("expected distinct-shard Class A items to execute concurrently")
+	}
+	close(release)
+}
+
+func TestDispatcherCooperativeAndUncooperativeShutdown(t *testing.T) {
+	// #20: Cooperative shutdown discards queued Class B, fails queued Class A, joins workers.
+	t.Run("cooperative_shutdown", func(t *testing.T) {
+		ctx := context.Background()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+
+		d, err := NewDispatcher(DispatcherConfig{
+			NumShards:          1,
+			ShardQueueCapacity: 4,
+			ClassAAckDeadline:  time.Second,
+			ClassAHandler: func(hCtx context.Context, w WorkItem) error {
+				msg := w.Update.(*tg.UpdateNewMessage).Message.(*tg.Message)
+				if msg.ID == 1 {
+					close(entered)
+					select {
+					case <-hCtx.Done():
+						return hCtx.Err()
+					case <-release:
+						return nil
+					}
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewDispatcher: %v", err)
+		}
+		if err := d.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		h1 := make(chan error, 1)
+		go func() { h1 <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "in-flight"}) }()
+		<-entered
+
+		_ = d.Handle(ctx, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateUserTyping{UserID: 1, Action: &tg.SendMessageTypingAction{}}}})
+		h2 := make(chan error, 1)
+		go func() { h2 <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 2, UserID: 2, Message: "queued"}) }()
+		for d.Metrics().ClassAAdmitted.Load() < 2 {
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(ctx, time.Second)
+		defer closeCancel()
+		if err := d.Close(closeCtx); err != nil {
+			t.Fatalf("cooperative Close = %v, want nil", err)
+		}
+		if err := <-h2; !errors.Is(err, ErrDispatcherClosed) {
+			t.Fatalf("queued Class A after Close = %v, want ErrDispatcherClosed", err)
+		}
+		<-h1
+		if a, b := d.QueueDepths(); a != 0 || b != 0 {
+			t.Fatalf("expected 0 queued depths after Close, got A=%d B=%d", a, b)
+		}
+		if err := d.Handle(ctx, &tg.UpdateShortMessage{ID: 3, UserID: 3, Message: "post-close"}); !errors.Is(err, ErrDispatcherClosed) {
+			t.Fatalf("Handle after Close = %v, want ErrDispatcherClosed", err)
+		}
+	})
+
+	// #21: Uncooperative handler ignoring ctx causes Close(ctx) to return ErrShutdownTimeout.
+	t.Run("uncooperative_shutdown_timeout", func(t *testing.T) {
+		ctx := context.Background()
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+
+		d, err := NewDispatcher(DispatcherConfig{
+			NumShards:          1,
+			ShardQueueCapacity: 4,
+			ClassAAckDeadline:  time.Second,
+			ClassAHandler: func(_ context.Context, _ WorkItem) error {
+				close(entered)
+				<-unblock
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewDispatcher: %v", err)
+		}
+		if err := d.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		go func() { _ = d.Handle(ctx, &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "stuck"}) }()
+		<-entered
+
+		expiredCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := d.Close(expiredCtx); !errors.Is(err, ErrShutdownTimeout) {
+			t.Fatalf("uncooperative Close = %v, want ErrShutdownTimeout", err)
+		}
+		close(unblock)
+	})
+}
+
+func TestDispatcherConcurrentSamePeerRace(t *testing.T) {
+	ctx := context.Background()
+	var count atomic.Int32
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          4,
+		ShardQueueCapacity: 8,
+		ClassAAckDeadline:  time.Second,
+		ClassAHandler: func(_ context.Context, _ WorkItem) error {
+			count.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	// #29: Concurrent Handle calls targeting the same PeerKey under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			_ = d.Handle(ctx, &tg.UpdateShortMessage{ID: id + 1, UserID: 42, Message: "concurrent"})
+		}(i)
+	}
+	wg.Wait()
+	if count.Load() != 16 {
+		t.Fatalf("count = %d, want 16", count.Load())
+	}
+}

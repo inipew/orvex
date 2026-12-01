@@ -15,6 +15,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgmock"
 
+	"github.com/inipew/orvex/internal/runtime"
 	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/peerstore"
 	"github.com/inipew/orvex/internal/store/sessionstore"
@@ -1569,4 +1570,106 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			t.Fatal("expected replacement Manager.Run to be called after fresh bootstrap commit")
 		}
 	})
+}
+
+func TestRunnerDispatcherStartupGetDifferenceIntegration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const uid int64 = 6060
+	_, sess, ps, pc, us := newTestRunnerPhase2Deps(t)
+	if err := us.CommitInitialBaseline(ctx, uid, updates.State{Pts: 10, Qts: 0, Date: 1700000000, Seq: 1}, 1700000001); err != nil {
+		t.Fatalf("CommitInitialBaseline: %v", err)
+	}
+
+	// Startup getDifference returns one new message (Pts=11) that gotd dispatches
+	// synchronously during state.Run(ctx) right after OnStart.
+	mock := tgmock.NewRequire(t)
+	mock.ExpectFunc(func(b bin.Encoder) {
+		if _, ok := b.(*tg.UpdatesGetDifferenceRequest); !ok {
+			t.Fatalf("expected UpdatesGetDifferenceRequest, got %T", b)
+		}
+	}).ThenResult(&tg.UpdatesDifference{
+		NewMessages: []tg.MessageClass{
+			&tg.Message{
+				ID:      99,
+				PeerID:  &tg.PeerUser{UserID: 777},
+				FromID:  &tg.PeerUser{UserID: 777},
+				Message: "startup-diff",
+				Date:    1700000010,
+			},
+		},
+		Users: []tg.UserClass{&tg.User{ID: 777, FirstName: "Bob"}},
+		State: tg.UpdatesState{Pts: 11, Qts: 0, Date: 1700000010, Seq: 1},
+	})
+	api := tg.NewClient(mock)
+
+	diffProcessed := make(chan runtime.WorkItem, 1)
+	disp, err := runtime.NewDispatcher(runtime.DispatcherConfig{
+		NumShards:          2,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  time.Second,
+		ClassAHandler: func(_ context.Context, w runtime.WorkItem) error {
+			diffProcessed <- w
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+
+	r, err := NewRunner(RunnerConfig{
+		AppID:          12345,
+		AppHash:        "0123456789abcdef",
+		SessionStorage: sess,
+		PeerStorage:    ps,
+		PeerCache:      pc,
+		UpdateStorage:  us,
+		UpdateHandler: telegram.UpdateHandlerFunc(func(hCtx context.Context, u tg.UpdatesClass) error {
+			return disp.Handle(hCtx, u)
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := disp.Start(); err != nil {
+		t.Fatalf("disp.Start: %v", err)
+	}
+	r.SetDispatcherAccepting(true)
+	defer func() {
+		r.SetDispatcherAccepting(false)
+		_ = disp.Close(ctx)
+	}()
+
+	onStartDone := make(chan struct{})
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- r.StartUpdates(ctx, api, uid, false, func(_ context.Context) {
+			close(onStartDone)
+		})
+	}()
+
+	select {
+	case <-onStartDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnStart")
+	}
+
+	select {
+	case item := <-diffProcessed:
+		if item.Peer != (runtime.PeerKey{Kind: runtime.PeerUser, ID: 777}) {
+			t.Fatalf("unexpected PeerKey = %+v", item.Peer)
+		}
+		if len(item.Entities.Users) != 1 {
+			t.Fatalf("expected preserved EntityContext.Users, got %d", len(item.Entities.Users))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for startup getDifference update in Dispatcher")
+	}
+
+	if err := r.StopUpdates(ctx); err != nil {
+		t.Fatalf("StopUpdates: %v", err)
+	}
+	<-runErrCh
 }
