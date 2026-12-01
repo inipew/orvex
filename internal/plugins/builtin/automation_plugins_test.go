@@ -445,18 +445,47 @@ func TestAFKReplyToOwnerAndCooldownFailureRetry(t *testing.T) {
 		t.Fatalf("stale releaseCooldown must not erase active cooldown, got %d replies", len(failResp.replies))
 	}
 
+	// 1b. In-flight saturation: when all MaxAFKCooldownEntries are inFlight, new
+	// reservation is rejected and map size never exceeds MaxAFKCooldownEntries.
+	satEnv := setupAutomationTest(t)
+	now := satEnv.afk.nowFn()
+	for i := int64(1); i <= MaxAFKCooldownEntries; i++ {
+		if _, ok := satEnv.afk.tryBeginCooldown(runtime.PeerKey{Kind: runtime.PeerUser, ID: i}, now); !ok {
+			t.Fatalf("expected reservation %d to succeed", i)
+		}
+	}
+	if _, ok := satEnv.afk.tryBeginCooldown(runtime.PeerKey{Kind: runtime.PeerUser, ID: MaxAFKCooldownEntries + 1}, now); ok {
+		t.Fatal("expected reservation above MaxAFKCooldownEntries when all entries are inFlight to be rejected")
+	}
+	satEnv.afk.mu.Lock()
+	satLen := len(satEnv.afk.lastSent)
+	satEnv.afk.mu.Unlock()
+	if satLen != MaxAFKCooldownEntries {
+		t.Fatalf("saturated lastSent len = %d, want %d", satLen, MaxAFKCooldownEntries)
+	}
+
 	// 2. F1: Group reply-to-owner triggers AFK via NewClassAHandler, while reply
-	// to non-owner message does NOT trigger AFK.
+	// to non-owner message or ReplyToPeerID-only does NOT trigger AFK.
 	mock := tgmock.NewRequire(t)
 	var groupReplies []string
-	// Expect 1 reply for the reply-to-owner message (msg 50 -> reply to owner msg 10).
+	// Expect:
+	// 1) Owner outgoing .afk busy (ID=10) -> MessagesEditMessageRequest
+	// 2) Reply to owner msg ID=10 (ReplyFrom unset) -> MessagesSendMessageRequest
+	// 3) Reply with ReplyFrom.FromID=ownerID in group 778 -> MessagesSendMessageRequest
 	mock.ExpectFunc(func(b bin.Encoder) {
-		req, ok := b.(*tg.MessagesSendMessageRequest)
-		if !ok {
-			t.Fatalf("expected MessagesSendMessageRequest, got %T", b)
+		if _, ok := b.(*tg.MessagesEditMessageRequest); !ok {
+			t.Fatalf("expected MessagesEditMessageRequest for outgoing .afk, got %T", b)
 		}
-		groupReplies = append(groupReplies, req.Message)
-	}).ThenResult(&tg.UpdateShortSentMessage{ID: 901, Pts: 1, PtsCount: 1, Date: 100})
+	}).ThenResult(&tg.Updates{})
+	for i := 0; i < 2; i++ {
+		mock.ExpectFunc(func(b bin.Encoder) {
+			req, ok := b.(*tg.MessagesSendMessageRequest)
+			if !ok {
+				t.Fatalf("expected MessagesSendMessageRequest, got %T", b)
+			}
+			groupReplies = append(groupReplies, req.Message)
+		}).ThenResult(&tg.UpdateShortSentMessage{ID: 901 + i, Pts: 1, PtsCount: 1, Date: 100})
+	}
 	api := tg.NewClient(mock)
 
 	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
@@ -471,13 +500,27 @@ func TestAFKReplyToOwnerAndCooldownFailureRetry(t *testing.T) {
 		t.Fatalf("NewClassAHandler: %v", err)
 	}
 
-	// Owner sends message ID=10 in group 777 (while AFK is enabled via .afk or pre-existing).
-	// Use .afk outgoing so AFK stays enabled AND msg ID=10 is recorded as an owner message.
-	mockEdit := tgmock.NewRequire(t)
-	_ = mockEdit
-	env.afk.RecordOwnerMessage(groupPeer, 10)
+	// Owner sends outgoing .afk busy (ID=10) through NewClassAHandler -> recorded automatically.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  groupPeer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{
+				ID:      10,
+				Out:     true,
+				PeerID:  &tg.PeerChat{ChatID: 777},
+				FromID:  &tg.PeerUser{UserID: ownerID},
+				Message: ".afk busy",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("owner outgoing .afk: %v", err)
+	}
+	if !env.afk.IsOwnerMessage(groupPeer, 10) {
+		t.Fatal("expected NewClassAHandler to record owner message ID=10")
+	}
 
-	// Stranger replies to stranger msg ID=20 -> MUST NOT trigger AFK.
+	// Stranger replies to stranger msg ID=20 (ReplyFrom unset) -> MUST NOT trigger AFK.
 	if err := handler(ctx, runtime.WorkItem{
 		Class: runtime.ClassA,
 		Peer:  groupPeer,
@@ -493,11 +536,29 @@ func TestAFKReplyToOwnerAndCooldownFailureRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reply-to-stranger: %v", err)
 	}
+	// Reply with ReplyToPeerID=ownerID only (ReplyFrom unset, msg ID=21 unknown) -> MUST NOT trigger AFK.
+	hdrPeerOnly := &tg.MessageReplyHeader{ReplyToMsgID: 21}
+	hdrPeerOnly.SetReplyToPeerID(&tg.PeerUser{UserID: ownerID})
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  groupPeer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{
+				ID:      491,
+				PeerID:  &tg.PeerChat{ChatID: 777},
+				FromID:  &tg.PeerUser{UserID: strangerID},
+				ReplyTo: hdrPeerOnly,
+				Message: "replyToPeerID only",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("replyToPeerID-only: %v", err)
+	}
 	if len(groupReplies) != 0 {
-		t.Fatalf("reply to stranger must not trigger AFK, got %v", groupReplies)
+		t.Fatalf("reply to stranger / ReplyToPeerID-only must not trigger AFK, got %v", groupReplies)
 	}
 
-	// Stranger replies to owner msg ID=10 -> MUST trigger AFK!
+	// Stranger replies to owner msg ID=10 (ReplyFrom unset) -> MUST trigger AFK!
 	if err := handler(ctx, runtime.WorkItem{
 		Class: runtime.ClassA,
 		Peer:  groupPeer,
@@ -515,5 +576,27 @@ func TestAFKReplyToOwnerAndCooldownFailureRetry(t *testing.T) {
 	}
 	if len(groupReplies) != 1 || !strings.Contains(groupReplies[0], "busy") {
 		t.Fatalf("expected AFK reply for reply-to-owner, got %v", groupReplies)
+	}
+
+	// Reply with explicit ReplyFrom.FromID=ownerID in another group (778) -> MUST trigger AFK!
+	hdrFrom := &tg.MessageReplyHeader{ReplyToMsgID: 99}
+	hdrFrom.SetReplyFrom(tg.MessageFwdHeader{FromID: &tg.PeerUser{UserID: ownerID}})
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  runtime.PeerKey{Kind: runtime.PeerChat, ID: 778},
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{
+				ID:      51,
+				PeerID:  &tg.PeerChat{ChatID: 778},
+				FromID:  &tg.PeerUser{UserID: strangerID},
+				ReplyTo: hdrFrom,
+				Message: "replying with ReplyFrom",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("reply-with-ReplyFrom: %v", err)
+	}
+	if len(groupReplies) != 2 || !strings.Contains(groupReplies[1], "busy") {
+		t.Fatalf("expected AFK reply for ReplyFrom=owner, got %v", groupReplies)
 	}
 }

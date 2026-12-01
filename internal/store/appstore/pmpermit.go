@@ -306,7 +306,7 @@ func (s *SQLiteStore) DeletePMPeer(ctx context.Context, ownerUserID, peerID int6
 
 // RecordPMWarning atomically checks approval/block state, prunes up to 64
 // expired rows, increments warn_count for unapproved/expired-approval peers,
-// transitions to local blocked status at maxWarns, and enforces MaxPMPeerEntriesPerOwner.
+// transitions to local blocked status after maxWarns warnings, and enforces MaxPMPeerEntriesPerOwner.
 func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, maxWarns int, nowUnix int64, ttl time.Duration) (PMPeerState, error) {
 	if ctx == nil {
 		return PMPeerState{}, errors.New("appstore: ctx must not be nil")

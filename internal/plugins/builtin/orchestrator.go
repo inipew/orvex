@@ -168,11 +168,10 @@ func isMentionOrReplyToOwner(msg *tg.Message, peer runtime.PeerKey, selfID int64
 		return false
 	}
 	if selfID > 0 {
-		if fromUser, ok := hdr.ReplyFrom.FromID.(*tg.PeerUser); ok && fromUser != nil && fromUser.UserID == selfID {
-			return true
-		}
-		if toPeer, ok := hdr.ReplyToPeerID.(*tg.PeerUser); ok && toPeer != nil && toPeer.UserID == selfID {
-			return true
+		if replyFrom, ok := hdr.GetReplyFrom(); ok {
+			if fromUser, ok := replyFrom.FromID.(*tg.PeerUser); ok && fromUser != nil && fromUser.UserID == selfID {
+				return true
+			}
 		}
 	}
 	return hdr.ReplyToMsgID > 0 && afk != nil && afk.IsOwnerMessage(peer, hdr.ReplyToMsgID)

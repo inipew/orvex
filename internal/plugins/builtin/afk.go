@@ -307,6 +307,9 @@ func (a *AFKController) tryBeginCooldown(peer runtime.PeerKey, now time.Time) (u
 			delete(a.lastSent, oldestKey)
 		}
 	}
+	if len(a.lastSent) >= MaxAFKCooldownEntries {
+		return 0, false
+	}
 
 	a.nextGen++
 	gen := a.nextGen
