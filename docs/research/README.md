@@ -23,8 +23,8 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 | **R2** | Python Client API Research | **Approved** | [02-python-client-api-comparison.md](02-python-client-api-comparison.md) |
 | **R3** | Userbot Feature and UX Research | **Approved** | [03-ultroid-feature-ux-study.md](03-ultroid-feature-ux-study.md), [04-userge-feature-architecture-study.md](04-userge-feature-architecture-study.md), [05-feature-inventory.md](05-feature-inventory.md) |
 | **R4** | Go MTProto Foundation Research | **Approved** | [06-gotd-technical-assessment.md](06-gotd-technical-assessment.md) |
-| **R5** | Cross-Reference Architecture Analysis | **Complete (Pending Review)** | [07-cross-reference-analysis.md](07-cross-reference-analysis.md) |
-| **R6** | Go Userbot Architecture Proposal | Not Started | `07-architecture-proposal.md` .. `13-development-roadmap.md` *(planned)* |
+| **R5** | Cross-Reference Architecture Analysis | **Approved** | [07-cross-reference-analysis.md](07-cross-reference-analysis.md) |
+| **R6** | Go Userbot Architecture Proposal | **Complete (Pending Review)** | [08-architecture-proposal.md](08-architecture-proposal.md) .. [14-development-roadmap.md](14-development-roadmap.md) |
 
 ---
 
@@ -50,11 +50,11 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 | D05 | Userge Feature Study | R3 | **Approved** | [04-userge-feature-architecture-study.md](04-userge-feature-architecture-study.md) |
 | D06 | gotd Technical Assessment | R4 | **Approved** | [06-gotd-technical-assessment.md](06-gotd-technical-assessment.md) |
 | D07 | Feature Inventory | R3 | **Approved** | [05-feature-inventory.md](05-feature-inventory.md) |
-| D08 | Cross-Reference Analysis | R5 | **Complete (Pending Review)** | [07-cross-reference-analysis.md](07-cross-reference-analysis.md) |
-| D09 | Architecture Proposal | R6 | Not Started | — |
-| D10 | Component Responsibility Matrix | R6 | Not Started | — |
-| D11 | Dependency and License Assessment | R0 (seed) / R6 (final) | Seeded in R0 | [00-research-baseline.md](00-research-baseline.md) |
-| D12 | Resource and Performance Strategy | R6 | Not Started | — |
-| D13 | Security and Reliability Strategy | R6 | Not Started | — |
-| D14 | Architecture Decision Records | R6 | Not Started | — |
-| D15 | Development Roadmap | R6 | Not Started | — |
+| D08 | Cross-Reference Analysis | R5 | **Approved** | [07-cross-reference-analysis.md](07-cross-reference-analysis.md) |
+| D09 | Architecture Proposal | R6 | **Complete (Pending Review)** | [08-architecture-proposal.md](08-architecture-proposal.md) |
+| D10 | Component Responsibility Matrix | R6 | **Complete (Pending Review)** | [09-component-responsibility-matrix.md](09-component-responsibility-matrix.md) |
+| D11 | Dependency and License Assessment | R0 (seed) / R6 (final) | **Complete (Pending Review)** | [10-dependency-and-license-assessment.md](10-dependency-and-license-assessment.md) |
+| D12 | Resource and Performance Strategy | R6 | **Complete (Pending Review)** | [11-resource-and-performance-strategy.md](11-resource-and-performance-strategy.md) |
+| D13 | Security and Reliability Strategy | R6 | **Complete (Pending Review)** | [12-security-and-reliability-strategy.md](12-security-and-reliability-strategy.md) |
+| D14 | Architecture Decision Records | R6 | **Complete (Pending Review)** | [13-architecture-decision-records.md](13-architecture-decision-records.md) |
+| D15 | Development Roadmap | R6 | **Complete (Pending Review)** | [14-development-roadmap.md](14-development-roadmap.md) |
