@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 // TaskID uniquely identifies a tracked background task within a TaskTracker.
@@ -20,10 +23,20 @@ type TaskInfo struct {
 	StartedAt time.Time
 }
 
+// TaskTrackerMetrics exposes low-cardinality atomic outcome counters.
+type TaskTrackerMetrics struct {
+	TasksSucceeded atomic.Uint64
+	TasksFailed    atomic.Uint64
+	TasksPanicked  atomic.Uint64
+	TasksCancelled atomic.Uint64
+}
+
 // TaskTrackerConfig configures a bounded TaskTracker.
 type TaskTrackerConfig struct {
 	MaxConcurrentTasks int
 	RootCtx            context.Context
+	Logger             *zap.Logger
+	OnTaskDone         func(info TaskInfo, duration time.Duration, err error)
 }
 
 var (
@@ -31,6 +44,8 @@ var (
 	ErrTooManyTasks = errors.New("runtime: task tracker capacity exhausted")
 	// ErrTaskTrackerClosed is returned when Go is called after Close has started.
 	ErrTaskTrackerClosed = errors.New("runtime: task tracker is closed")
+	// ErrTaskPanicked indicates a background task panicked and was recovered.
+	ErrTaskPanicked = errors.New("runtime: background task panicked")
 )
 
 type taskEntry struct {
@@ -45,6 +60,9 @@ type TaskTracker struct {
 	maxConcurrent int
 	rootCtx       context.Context
 	rootCancel    context.CancelFunc
+	logger        *zap.Logger
+	onTaskDone    func(info TaskInfo, duration time.Duration, err error)
+	metrics       TaskTrackerMetrics
 
 	mu        sync.Mutex
 	closing   bool
@@ -69,9 +87,19 @@ func NewTaskTracker(cfg TaskTrackerConfig) (*TaskTracker, error) {
 		maxConcurrent: cfg.MaxConcurrentTasks,
 		rootCtx:       rootCtx,
 		rootCancel:    rootCancel,
+		logger:        cfg.Logger,
+		onTaskDone:    cfg.OnTaskDone,
 		active:        make(map[TaskID]*taskEntry),
 		closeDone:     make(chan struct{}),
 	}, nil
+}
+
+// Metrics returns the low-cardinality outcome counters for TaskTracker.
+func (t *TaskTracker) Metrics() *TaskTrackerMetrics {
+	if t == nil {
+		return nil
+	}
+	return &t.metrics
 }
 
 // Go registers and launches a bounded background task whose context is derived
@@ -100,13 +128,14 @@ func (t *TaskTracker) Go(name string, peer PeerKey, fn func(ctx context.Context)
 	t.nextID++
 	id := TaskID(t.nextID)
 	taskCtx, cancel := context.WithCancel(t.rootCtx)
+	info := TaskInfo{
+		ID:        id,
+		Name:      name,
+		Peer:      peer,
+		StartedAt: time.Now(),
+	}
 	t.active[id] = &taskEntry{
-		info: TaskInfo{
-			ID:        id,
-			Name:      name,
-			Peer:      peer,
-			StartedAt: time.Now(),
-		},
+		info:   info,
 		cancel: cancel,
 	}
 	// wg.Add(1) MUST happen under t.mu while !t.closing before spawning goroutine.
@@ -115,13 +144,50 @@ func (t *TaskTracker) Go(name string, peer PeerKey, fn func(ctx context.Context)
 
 	go func() {
 		defer t.wg.Done()
+		var err error
+		var panicked bool
 		defer func() {
+			if rec := recover(); rec != nil {
+				panicked = true
+				err = fmt.Errorf("%w: %v", ErrTaskPanicked, rec)
+				t.metrics.TasksPanicked.Add(1)
+				if t.logger != nil {
+					t.logger.Error("background task panic recovered",
+						zap.String("task", info.Name),
+						zap.Uint8("peer_kind", uint8(info.Peer.Kind)),
+						zap.Stack("stack"),
+					)
+				}
+			}
 			cancel()
 			t.mu.Lock()
 			delete(t.active, id)
 			t.mu.Unlock()
+
+			duration := time.Since(info.StartedAt)
+			if !panicked {
+				switch {
+				case err == nil:
+					t.metrics.TasksSucceeded.Add(1)
+				case errors.Is(err, context.Canceled):
+					t.metrics.TasksCancelled.Add(1)
+				default:
+					t.metrics.TasksFailed.Add(1)
+					if t.logger != nil {
+						t.logger.Warn("background task failed",
+							zap.String("task", info.Name),
+							zap.Uint8("peer_kind", uint8(info.Peer.Kind)),
+							zap.Error(err),
+						)
+					}
+				}
+			}
+			if t.onTaskDone != nil {
+				t.onTaskDone(info, duration, err)
+			}
 		}()
-		_ = fn(taskCtx)
+
+		err = fn(taskCtx)
 	}()
 
 	return id, nil

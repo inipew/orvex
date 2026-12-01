@@ -11,6 +11,7 @@ import (
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 
+	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/sqlite"
 )
 
@@ -20,7 +21,7 @@ func openMigratedUpdateStore(t *testing.T, ctx context.Context, name string) (*s
 	if err != nil {
 		t.Fatalf("OpenPools: %v", err)
 	}
-	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{Migration(1)}); err != nil {
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase1()); err != nil {
 		_ = pools.Close()
 		t.Fatalf("Migrate: %v", err)
 	}

@@ -34,6 +34,18 @@ func TestDispatcherValidationAndPeerKeyIsolation(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error when ShardQueueCapacity < 4")
 	}
+	if _, err := NewDispatcher(DispatcherConfig{
+		NumShards:     maxNumShards + 1,
+		ClassAHandler: func(context.Context, WorkItem) error { return nil },
+	}); err == nil {
+		t.Fatal("expected error when NumShards > maxNumShards")
+	}
+	if _, err := NewDispatcher(DispatcherConfig{
+		ShardQueueCapacity: maxShardQueueCapacity + 1,
+		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+	}); err == nil {
+		t.Fatal("expected error when ShardQueueCapacity > maxShardQueueCapacity")
+	}
 
 	// Peer type collision check (#15): PeerUser(42), PeerChat(42), PeerChannel(42) are distinct keys.
 	u := PeerKey{Kind: PeerUser, ID: 42}
@@ -223,13 +235,7 @@ func TestDispatcherClassBQuotaPriorityHeadroomAndBoundary(t *testing.T) {
 	}()
 
 	// Wait until Class A is admitted into the shard before releasing workerGate.
-	for d.Metrics().ClassAAdmitted.Load() < 2 {
-		select {
-		case err := <-priorityDone:
-			t.Fatalf("priority Class A exited early: %v", err)
-		default:
-		}
-	}
+	waitAdmitted2(t, d, priorityDone)
 
 	close(workerGate)
 	if err := <-holdErrCh; err != nil {
@@ -292,8 +298,7 @@ func TestDispatcherPreExecExpirationGuardAndSharedBatchDeadline(t *testing.T) {
 		secondDone <- d.Handle(item2Ctx, &tg.UpdateShortMessage{ID: 2, UserID: 2, Message: "expired-in-queue"})
 	}()
 
-	for d.Metrics().ClassAAdmitted.Load() < 2 {
-	}
+	waitAdmitted2(t, d, secondDone)
 	item2Cancel()
 
 	if err := <-secondDone; !errors.Is(err, context.Canceled) {
@@ -409,8 +414,7 @@ func TestDispatcherCooperativeAndUncooperativeShutdown(t *testing.T) {
 		_ = d.Handle(ctx, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateUserTyping{UserID: 1, Action: &tg.SendMessageTypingAction{}}}})
 		h2 := make(chan error, 1)
 		go func() { h2 <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 2, UserID: 2, Message: "queued"}) }()
-		for d.Metrics().ClassAAdmitted.Load() < 2 {
-		}
+		waitAdmitted2(t, d, h2)
 
 		closeCtx, closeCancel := context.WithTimeout(ctx, time.Second)
 		defer closeCancel()
@@ -786,4 +790,145 @@ func TestDispatcherReadinessReentrantCloseAndBoundedTimeout(t *testing.T) {
 	if err := d2.Close(context.Background()); err != nil {
 		t.Fatalf("final d2.Close = %v, want nil", err)
 	}
+}
+
+func waitAdmitted2(t *testing.T, d *Dispatcher, earlyErr <-chan error) {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(2 * time.Second)
+	for d.Metrics().ClassAAdmitted.Load() < 2 {
+		select {
+		case err := <-earlyErr:
+			t.Fatalf("queued Class A exited unexpectedly early: %v", err)
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatal("timed out waiting for 2nd Class A admission")
+		}
+	}
+}
+
+type unknownUpdatesEnvelope struct {
+	tg.UpdatesClass
+}
+
+func TestDispatcherAckDeadlinePostHandlerGuardAndUnknownEnvelope(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Handler ignores cancellation and returns nil AFTER ClassAAckDeadline ->
+	// Dispatcher must still fail with DeadlineExceeded (never ack nil!).
+	handlerDone := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  20 * time.Millisecond,
+		ClassAHandler: func(_ context.Context, _ WorkItem) error {
+			<-releaseHandler
+			close(handlerDone)
+			return nil // Intentionally ignores ctx cancellation and returns nil!
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close(ctx) }()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Handle(ctx, &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "ignore-cancel"})
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Handle after ignored deadline = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Handle deadline failure")
+	}
+	close(releaseHandler)
+	<-handlerDone
+
+	// 2. Unknown tg.UpdatesClass envelope fails closed with ErrUnknownUpdatesEnvelope.
+	if err := d.Handle(ctx, &unknownUpdatesEnvelope{}); !errors.Is(err, ErrUnknownUpdatesEnvelope) {
+		t.Fatalf("unknown envelope err = %v, want ErrUnknownUpdatesEnvelope", err)
+	}
+	if d.Metrics().UnexpectedEnvelope.Load() != 1 {
+		t.Fatalf("UnexpectedEnvelope = %d, want 1", d.Metrics().UnexpectedEnvelope.Load())
+	}
+
+	// 3. Dispatcher closed while handler ignores cancellation and returns nil -> ErrDispatcherClosed.
+	entered := make(chan struct{})
+	var execCancelled <-chan struct{}
+	release2 := make(chan struct{})
+	d2, _ := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  5 * time.Second,
+		ClassAHandler: func(hctx context.Context, _ WorkItem) error {
+			execCancelled = hctx.Done()
+			close(entered)
+			<-release2
+			return nil
+		},
+	})
+	_ = d2.Start()
+	h2Err := make(chan error, 1)
+	go func() {
+		h2Err <- d2.Handle(ctx, &tg.UpdateShortMessage{ID: 2, UserID: 2, Message: "close-ignore"})
+	}()
+	<-entered
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- d2.Close(ctx) }()
+	<-execCancelled
+	close(release2)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("d2.Close = %v, want nil", err)
+	}
+	if err := <-h2Err; !errors.Is(err, ErrDispatcherClosed) {
+		t.Fatalf("Handle during Close = %v, want ErrDispatcherClosed", err)
+	}
+
+	// 4. Partial admission failure in multi-item Class A batch returns error.
+	entered3 := make(chan struct{})
+	release3 := make(chan struct{})
+	d3, _ := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  30 * time.Millisecond,
+		ClassAHandler: func(_ context.Context, w WorkItem) error {
+			msg := w.Update.(*tg.UpdateNewMessage).Message.(*tg.Message)
+			if msg.ID == 100 {
+				close(entered3)
+				<-release3
+			}
+			return nil
+		},
+	})
+	_ = d3.Start()
+	defer func() { _ = d3.Close(ctx) }()
+
+	// Occupy worker with ID=100.
+	go func() { _ = d3.Handle(ctx, &tg.UpdateShortMessage{ID: 100, UserID: 1, Message: "busy"}) }()
+	<-entered3
+
+	// Batch with 5 Class A items on Q=4 saturates shard and fails admission partway through.
+	largeBatch := &tg.Updates{
+		Updates: []tg.UpdateClass{
+			newMsgUpdate(&tg.PeerUser{UserID: 1}, 101, "a"),
+			newMsgUpdate(&tg.PeerUser{UserID: 1}, 102, "b"),
+			newMsgUpdate(&tg.PeerUser{UserID: 1}, 103, "c"),
+			newMsgUpdate(&tg.PeerUser{UserID: 1}, 104, "d"),
+			newMsgUpdate(&tg.PeerUser{UserID: 1}, 105, "e"),
+		},
+	}
+	if err := d3.Handle(ctx, largeBatch); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("partial admission failure err = %v, want context.DeadlineExceeded", err)
+	}
+	close(release3)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,6 +59,15 @@ type adminInflightCall struct {
 //     stale flights so new callers never join invalidated lookups and stale RPCs
 //     never write back or delete newer flights,
 //   - detached bounded RPC context so caller 1 cancellation does not abort caller 2.
+//
+// AdminCacheMetrics exposes low-cardinality atomic cache counters.
+type AdminCacheMetrics struct {
+	Hits          atomic.Uint64
+	Misses        atomic.Uint64
+	Errors        atomic.Uint64
+	Invalidations atomic.Uint64
+}
+
 type AdminCache struct {
 	ttl         time.Duration
 	maxEntries  int
@@ -66,6 +76,7 @@ type AdminCache struct {
 	rootCtx     context.Context
 	check       AdminCheckFunc
 	now         func() time.Time
+	metrics     AdminCacheMetrics
 
 	mu             sync.Mutex
 	entries        map[adminCacheKey]adminCacheEntry
@@ -109,6 +120,11 @@ func NewAdminCache(cfg AdminCacheConfig) (*AdminCache, error) {
 		lruList:     list.New(),
 		inflight:    make(map[adminCacheKey]*adminInflightCall),
 	}, nil
+}
+
+// Metrics returns low-cardinality atomic counters for AdminCache.
+func (c *AdminCache) Metrics() *AdminCacheMetrics {
+	return &c.metrics
 }
 
 // Len returns the current number of cached entries.
@@ -158,6 +174,7 @@ func (c *AdminCache) Invalidate(peer PeerKey, userID int64) {
 		delete(c.inflight, key)
 	}
 	c.mu.Unlock()
+	c.metrics.Invalidations.Add(1)
 }
 
 // InvalidatePeer removes all cached entries for peer and detaches all in-flight
@@ -176,6 +193,7 @@ func (c *AdminCache) InvalidatePeer(peer PeerKey) {
 		}
 	}
 	c.mu.Unlock()
+	c.metrics.Invalidations.Add(1)
 }
 
 // IsAdmin returns whether userID has admin rights in peer, using cached
@@ -196,15 +214,18 @@ func (c *AdminCache) IsAdmin(ctx context.Context, peer PeerKey, userID int64) (b
 		if now.Before(ent.expiresAt) {
 			c.lruList.MoveToBack(ent.elem)
 			c.mu.Unlock()
+			c.metrics.Hits.Add(1)
 			return ent.isAdmin, nil
 		}
 		c.deleteEntryLocked(key)
 	}
+	c.metrics.Misses.Add(1)
 
 	call, exists := c.inflight[key]
 	if !exists {
 		if c.activeInflight >= c.maxInflight {
 			c.mu.Unlock()
+			c.metrics.Errors.Add(1)
 			return false, ErrAdminCacheInflightFull
 		}
 		call = &adminInflightCall{done: make(chan struct{}), waiters: 1}
@@ -226,6 +247,8 @@ func (c *AdminCache) IsAdmin(ctx context.Context, peer PeerKey, userID int64) (b
 			flight.err = err
 			if err == nil && !flight.stale {
 				c.putLocked(key, isAdmin, c.now().Add(c.ttl))
+			} else if err != nil {
+				c.metrics.Errors.Add(1)
 			}
 			// Only delete c.inflight[key] if it still points to THIS flight;
 			// a newer generation flight after Invalidate must not be disturbed.
@@ -239,6 +262,14 @@ func (c *AdminCache) IsAdmin(ctx context.Context, peer PeerKey, userID int64) (b
 		call.waiters++
 		c.mu.Unlock()
 	}
+
+	defer func() {
+		c.mu.Lock()
+		if call.waiters > 0 {
+			call.waiters--
+		}
+		c.mu.Unlock()
+	}()
 
 	select {
 	case <-ctx.Done():

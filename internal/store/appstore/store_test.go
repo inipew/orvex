@@ -146,3 +146,26 @@ func TestAppStoreNoDDLInConstructorAndCRUD(t *testing.T) {
 		t.Fatalf("cancelled ListPluginStates = %v, want context.Canceled", err)
 	}
 }
+
+func TestAppStoreConfigBoundsAndPeerValidation(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openMigratedAppStore(t)
+
+	if err := store.SetPluginEnabled(ctx, "cfgbound", true, 100); err != nil {
+		t.Fatalf("SetPluginEnabled: %v", err)
+	}
+	oversizedKey := string(make([]byte, MaxConfigKeyBytes+1))
+	if err := store.SetPluginConfig(ctx, "cfgbound", oversizedKey, "v", 100); !errors.Is(err, ErrConfigTooLarge) {
+		t.Fatalf("oversized key err = %v, want ErrConfigTooLarge", err)
+	}
+	oversizedVal := string(make([]byte, MaxConfigValueBytes+1))
+	if err := store.SetPluginConfig(ctx, "cfgbound", "k", oversizedVal, 100); !errors.Is(err, ErrConfigTooLarge) {
+		t.Fatalf("oversized val err = %v, want ErrConfigTooLarge", err)
+	}
+	if err := store.DisableChat(ctx, runtime.PeerKey{Kind: runtime.PeerGlobal, ID: 0}, 100); err == nil {
+		t.Fatal("expected DisableChat to reject PeerGlobal")
+	}
+	if err := store.DisableChat(ctx, runtime.PeerKey{Kind: runtime.PeerChat, ID: -1}, 100); err == nil {
+		t.Fatal("expected DisableChat to reject Peer.ID <= 0")
+	}
+}

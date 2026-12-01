@@ -85,19 +85,6 @@ func newPhase2TestStack(t *testing.T) *phase2TestStack {
 	if err != nil {
 		t.Fatalf("appstore: %v", err)
 	}
-	reg, err := plugins.NewRegistry(as)
-	if err != nil {
-		t.Fatalf("NewRegistry: %v", err)
-	}
-	tt, err := runtime.NewTaskTracker(runtime.TaskTrackerConfig{
-		MaxConcurrentTasks: 8,
-		RootCtx:            ctx,
-	})
-	if err != nil {
-		t.Fatalf("NewTaskTracker: %v", err)
-	}
-	t.Cleanup(func() { _ = tt.Close(context.Background()) })
-
 	ac, err := runtime.NewAdminCache(runtime.AdminCacheConfig{
 		TTL:         10 * time.Second,
 		MaxEntries:  16,
@@ -119,6 +106,25 @@ func newPhase2TestStack(t *testing.T) *phase2TestStack {
 	if err != nil {
 		t.Fatalf("NewLogger: %v", err)
 	}
+
+	reg, err := plugins.NewRegistry(plugins.RegistryConfig{
+		Store:       as,
+		PolicyStore: as,
+		AdminCache:  ac,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	tt, err := runtime.NewTaskTracker(runtime.TaskTrackerConfig{
+		MaxConcurrentTasks: 8,
+		RootCtx:            ctx,
+		Logger:             logger,
+	})
+	if err != nil {
+		t.Fatalf("NewTaskTracker: %v", err)
+	}
+	t.Cleanup(func() { _ = tt.Close(context.Background()) })
 
 	return &phase2TestStack{
 		pools:     pools,
@@ -241,24 +247,18 @@ func TestPhase2EndToEndPipelineAndAutoDelete(t *testing.T) {
 				AllowedScopes: runtime.ScopePrivate,
 				OnlyAdmins:    true,
 			},
-			Handler: runtime.BuildCommandChain(
-				runtime.CommandPolicy{Name: "echo", AllowedScopes: runtime.ScopePrivate, OnlyAdmins: true},
-				stack.appStore,
-				stack.admin,
-				stack.logger,
-				func(c *runtime.CommandContext) error {
-					cmdExecuted.Add(1)
-					out := strings.Join(c.Args, " ")
-					if c.Flags["upper"].Bool {
-						out = strings.ToUpper(out)
-					}
-					msgID, err := c.Responder.EditOrReply(c.Ctx, out)
-					if err != nil {
-						return err
-					}
-					return c.Responder.AutoDelete(c.Ctx, msgID, 0)
-				},
-			),
+			Handler: func(c *runtime.CommandContext) error {
+				cmdExecuted.Add(1)
+				out := strings.Join(c.Args, " ")
+				if c.Flags["upper"].Bool {
+					out = strings.ToUpper(out)
+				}
+				msgID, err := c.Responder.EditOrReply(c.Ctx, out)
+				if err != nil {
+					return err
+				}
+				return c.Responder.AutoDelete(c.Ctx, msgID, 0)
+			},
 		}},
 	}); err != nil {
 		t.Fatalf("Register: %v", err)

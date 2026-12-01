@@ -627,3 +627,52 @@ func TestAdminCacheBoundedInflightAndEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateFlagSpecsAndAdminCacheWaiterDecrement(t *testing.T) {
+	// 1. FlagSpec validation rejects duplicate names, duplicate shorts, and unknown FlagKind.
+	if err := ValidateFlagSpecs([]FlagSpec{{Name: "a", Kind: FlagBool}, {Name: "a", Kind: FlagString}}); !errors.Is(err, ErrInvalidFlagSpec) {
+		t.Fatalf("duplicate FlagSpec.Name = %v, want ErrInvalidFlagSpec", err)
+	}
+	if err := ValidateFlagSpecs([]FlagSpec{{Name: "a", Short: "x", Kind: FlagBool}, {Name: "b", Short: "x", Kind: FlagString}}); !errors.Is(err, ErrInvalidFlagSpec) {
+		t.Fatalf("duplicate FlagSpec.Short = %v, want ErrInvalidFlagSpec", err)
+	}
+	if err := ValidateFlagSpecs([]FlagSpec{{Name: "a", Kind: FlagKind(99)}}); !errors.Is(err, ErrInvalidFlagSpec) {
+		t.Fatalf("unknown FlagKind = %v, want ErrInvalidFlagSpec", err)
+	}
+
+	// 2. AdminCache.InflightWaiters decrements back to 0 on caller cancellation and completion.
+	ctx := context.Background()
+	peer := PeerKey{Kind: PeerChat, ID: 42}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	cache, err := NewAdminCache(AdminCacheConfig{
+		TTL:         10 * time.Second,
+		MaxEntries:  4,
+		MaxInflight: 4,
+		Check: func(_ context.Context, _ PeerKey, _ int64) (bool, error) {
+			close(entered)
+			<-release
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAdminCache: %v", err)
+	}
+
+	c1Ctx, c1Cancel := context.WithCancel(ctx)
+	c1Err := make(chan error, 1)
+	go func() { _, e := cache.IsAdmin(c1Ctx, peer, 7); c1Err <- e }()
+	<-entered
+
+	if got := cache.InflightWaiters(peer, 7); got != 1 {
+		t.Fatalf("InflightWaiters before cancel = %d, want 1", got)
+	}
+	c1Cancel()
+	<-c1Err
+
+	if got := cache.InflightWaiters(peer, 7); got != 0 {
+		t.Fatalf("InflightWaiters after caller cancel = %d, want 0", got)
+	}
+	close(release)
+}

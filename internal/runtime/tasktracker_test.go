@@ -18,7 +18,14 @@ func TestTaskTrackerLifecycleCapacityCancelSnapshotAndClose(t *testing.T) {
 		t.Fatal("expected error when MaxConcurrentTasks <= 0")
 	}
 
-	tt, err := NewTaskTracker(TaskTrackerConfig{MaxConcurrentTasks: 2, RootCtx: ctx})
+	doneCh := make(chan TaskID, 4)
+	tt, err := NewTaskTracker(TaskTrackerConfig{
+		MaxConcurrentTasks: 2,
+		RootCtx:            ctx,
+		OnTaskDone: func(info TaskInfo, _ time.Duration, _ error) {
+			doneCh <- info.ID
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewTaskTracker: %v", err)
 	}
@@ -71,11 +78,16 @@ func TestTaskTrackerLifecycleCapacityCancelSnapshotAndClose(t *testing.T) {
 	if !tt.Cancel(id2) {
 		t.Fatal("Cancel(id2) returned false")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for tt.ActiveCount() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for task2 cleanup, active=%d", tt.ActiveCount())
+	select {
+	case finishedID := <-doneCh:
+		if finishedID != id2 {
+			t.Fatalf("finishedID = %d, want %d", finishedID, id2)
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for task2 cleanup, active=%d", tt.ActiveCount())
+	}
+	if got := tt.ActiveCount(); got != 1 {
+		t.Fatalf("ActiveCount = %d, want 1", got)
 	}
 
 	// Cooperative shutdown cancels task1 and returns nil.
@@ -159,7 +171,13 @@ func TestTaskTrackerGoCloseRaceAndShutdownTimeout(t *testing.T) {
 
 func TestResponderAutoDeleteWithTaskTracker(t *testing.T) {
 	ctx := context.Background()
-	tt, err := NewTaskTracker(TaskTrackerConfig{MaxConcurrentTasks: 1})
+	taskDoneCh := make(chan error, 4)
+	tt, err := NewTaskTracker(TaskTrackerConfig{
+		MaxConcurrentTasks: 1,
+		OnTaskDone: func(_ TaskInfo, _ time.Duration, err error) {
+			taskDoneCh <- err
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewTaskTracker: %v", err)
 	}
@@ -197,11 +215,16 @@ func TestResponderAutoDeleteWithTaskTracker(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for MessagesDeleteMessages")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for tt.ActiveCount() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("AutoDelete task not cleaned up, active=%d", tt.ActiveCount())
+	select {
+	case err := <-taskDoneCh:
+		if err != nil {
+			t.Fatalf("AutoDelete user task err = %v, want nil", err)
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AutoDelete task completion")
+	}
+	if tt.ActiveCount() != 0 {
+		t.Fatalf("AutoDelete task not cleaned up, active=%d", tt.ActiveCount())
 	}
 
 	// 2. Channel peer uses ChannelsDeleteMessages.
@@ -229,9 +252,40 @@ func TestResponderAutoDeleteWithTaskTracker(t *testing.T) {
 		t.Fatalf("chanDelCalls = %d, want 1", api.chanDelCalls.Load())
 	}
 
-	// 3. Capacity exhaustion and shutdown cancellation.
-	for tt.ActiveCount() != 0 {
+	// 3. Wait deterministically for channel AutoDelete task completion, then test
+	// capacity exhaustion, RPC error observability, and shutdown cancellation.
+	select {
+	case err := <-taskDoneCh:
+		if err != nil {
+			t.Fatalf("AutoDelete channel task err = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for channel AutoDelete task completion")
 	}
+
+	// Verify RPC failure in AutoDelete is captured by TaskTracker metrics and OnTaskDone.
+	rpcErrAPI := &fakeTGResponderAPI{deleteErr: errors.New("delete rpc failed")}
+	rFail, _ := NewTGResponder(TGResponderConfig{
+		API:         rpcErrAPI,
+		InputPeer:   &tg.InputPeerUser{UserID: 1, AccessHash: 2},
+		Peer:        PeerKey{Kind: PeerUser, ID: 1},
+		TaskTracker: tt,
+	})
+	if err := rFail.AutoDelete(ctx, 111, 0); err != nil {
+		t.Fatalf("AutoDelete scheduling: %v", err)
+	}
+	select {
+	case err := <-taskDoneCh:
+		if err == nil {
+			t.Fatal("expected AutoDelete RPC error to be reported via TaskTracker")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AutoDelete failure report")
+	}
+	if tt.Metrics().TasksFailed.Load() != 1 {
+		t.Fatalf("TasksFailed = %d, want 1", tt.Metrics().TasksFailed.Load())
+	}
+
 	var delCalled atomic.Bool
 	// Schedule a long delay (1 hour) and cancel via TaskTracker.Close -> must NOT call delete.
 	apiNoDel := &fakeTGResponderAPI{}
@@ -257,5 +311,38 @@ func TestResponderAutoDeleteWithTaskTracker(t *testing.T) {
 	}
 	if err := rLong.AutoDelete(ctx, 779, time.Millisecond); !errors.Is(err, ErrTaskTrackerClosed) {
 		t.Fatalf("AutoDelete after Close = %v, want ErrTaskTrackerClosed", err)
+	}
+}
+
+func TestTaskTrackerPanicRecoveryAndOutcomeMetrics(t *testing.T) {
+	ctx := context.Background()
+	doneCh := make(chan error, 1)
+	tt, err := NewTaskTracker(TaskTrackerConfig{
+		MaxConcurrentTasks: 2,
+		OnTaskDone: func(_ TaskInfo, _ time.Duration, err error) {
+			doneCh <- err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTaskTracker: %v", err)
+	}
+	defer func() { _ = tt.Close(ctx) }()
+
+	if _, err := tt.Go("panicker", PeerKey{Kind: PeerUser, ID: 1}, func(context.Context) error {
+		panic("boom")
+	}); err != nil {
+		t.Fatalf("Go panicker: %v", err)
+	}
+
+	select {
+	case err := <-doneCh:
+		if !errors.Is(err, ErrTaskPanicked) {
+			t.Fatalf("panic task err = %v, want ErrTaskPanicked", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for panic recovery")
+	}
+	if tt.Metrics().TasksPanicked.Load() != 1 || tt.ActiveCount() != 0 {
+		t.Fatalf("TasksPanicked=%d ActiveCount=%d, want (1, 0)", tt.Metrics().TasksPanicked.Load(), tt.ActiveCount())
 	}
 }

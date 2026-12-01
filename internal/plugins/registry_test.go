@@ -37,7 +37,7 @@ func TestRegistryRegistrationDuplicatesLookupAndDisabledGuard(t *testing.T) {
 	ctx := context.Background()
 	store, _, _ := openRegistryDeps(t)
 
-	reg, err := NewRegistry(store)
+	reg, err := NewRegistry(RegistryConfig{Store: store, PolicyStore: store})
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
@@ -50,10 +50,48 @@ func TestRegistryRegistrationDuplicatesLookupAndDisabledGuard(t *testing.T) {
 		Commands: []CommandDef{{
 			Name:    "ping",
 			Aliases: []string{"p"},
+			Policy:  runtime.CommandPolicy{AllowedScopes: runtime.ScopeAll},
 			Handler: func(_ *runtime.CommandContext) error { pingRan++; return nil },
 		}},
 	}); err != nil {
 		t.Fatalf("Register core: %v", err)
+	}
+
+	// Public && OwnerOnly rejected at Register.
+	if err := reg.Register(PluginDef{
+		Name: "bad_policy",
+		Commands: []CommandDef{{
+			Name:    "bad1",
+			Policy:  runtime.CommandPolicy{Public: true, OwnerOnly: true, AllowedScopes: runtime.ScopeAll},
+			Handler: func(*runtime.CommandContext) error { return nil },
+		}},
+	}); !errors.Is(err, runtime.ErrInvalidCommandPolicy) {
+		t.Fatalf("Public&&OwnerOnly Register = %v, want ErrInvalidCommandPolicy", err)
+	}
+
+	// Mismatched Policy.Name rejected at Register.
+	if err := reg.Register(PluginDef{
+		Name: "bad_policy_name",
+		Commands: []CommandDef{{
+			Name:    "deleteall",
+			Policy:  runtime.CommandPolicy{Name: "ping", AllowedScopes: runtime.ScopeAll},
+			Handler: func(*runtime.CommandContext) error { return nil },
+		}},
+	}); !errors.Is(err, runtime.ErrInvalidCommandPolicy) {
+		t.Fatalf("mismatched Policy.Name Register = %v, want ErrInvalidCommandPolicy", err)
+	}
+
+	// Invalid FlagSpec rejected at Register.
+	if err := reg.Register(PluginDef{
+		Name: "bad_flags",
+		Commands: []CommandDef{{
+			Name:    "badf",
+			Flags:   []runtime.FlagSpec{{Name: "dup", Kind: runtime.FlagBool}, {Name: "dup", Kind: runtime.FlagBool}},
+			Policy:  runtime.CommandPolicy{AllowedScopes: runtime.ScopeAll},
+			Handler: func(*runtime.CommandContext) error { return nil },
+		}},
+	}); !errors.Is(err, runtime.ErrInvalidFlagSpec) {
+		t.Fatalf("invalid FlagSpec Register = %v, want ErrInvalidFlagSpec", err)
 	}
 
 	// Duplicate plugin name rejected.
@@ -103,16 +141,46 @@ func TestRegistryRegistrationDuplicatesLookupAndDisabledGuard(t *testing.T) {
 		t.Fatal("Snapshot mutated internal Registry config")
 	}
 
-	// Execute enabled command succeeds.
-	if err := reg.ExecuteCommand(&runtime.CommandContext{Command: "p"}); err != nil || pingRan != 1 {
+	// Execute enabled command as owner succeeds through middleware.
+	ownerCtx := &runtime.CommandContext{
+		Ctx:      ctx,
+		SelfID:   1,
+		SenderID: 1,
+		Peer:     runtime.PeerKey{Kind: runtime.PeerUser, ID: 1},
+		Command:  "p",
+	}
+	if err := reg.ExecuteCommand(ownerCtx); err != nil || pingRan != 1 {
 		t.Fatalf("ExecuteCommand(p) = %v, pingRan=%d", err, pingRan)
+	}
+
+	// Non-owner unauthorized caller is rejected by middleware (cannot bypass via ExecuteCommand).
+	unauthCtx := &runtime.CommandContext{
+		Ctx:      ctx,
+		SelfID:   1,
+		SenderID: 55,
+		Peer:     runtime.PeerKey{Kind: runtime.PeerUser, ID: 55},
+		Command:  "p",
+	}
+	if err := reg.ExecuteCommand(unauthCtx); !errors.Is(err, runtime.ErrUnauthorized) {
+		t.Fatalf("ExecuteCommand(unauth) = %v, want ErrUnauthorized", err)
+	}
+
+	// Sudo user with canonical "ping" in sudo_commands can execute alias "p".
+	if err := store.AddSudoUser(ctx, 55, 100); err != nil {
+		t.Fatalf("AddSudoUser: %v", err)
+	}
+	if err := store.AddSudoCommand(ctx, "ping", 100); err != nil {
+		t.Fatalf("AddSudoCommand: %v", err)
+	}
+	if err := reg.ExecuteCommand(unauthCtx); err != nil || pingRan != 2 {
+		t.Fatalf("ExecuteCommand(sudo alias p) = %v, pingRan=%d", err, pingRan)
 	}
 
 	// Disable plugin -> ExecuteCommand rejected with ErrPluginDisabled.
 	if err := reg.DisablePlugin(ctx, "core"); err != nil {
 		t.Fatalf("DisablePlugin: %v", err)
 	}
-	if err := reg.ExecuteCommand(&runtime.CommandContext{Command: "ping"}); !errors.Is(err, ErrPluginDisabled) {
+	if err := reg.ExecuteCommand(ownerCtx); !errors.Is(err, ErrPluginDisabled) {
 		t.Fatalf("ExecuteCommand disabled = %v, want ErrPluginDisabled", err)
 	}
 
@@ -152,7 +220,7 @@ func TestRegistryHydrationFailurePersistenceAndConcurrentMutations(t *testing.T)
 	}
 	defer unmigratedPools.Close()
 	badStore, _ := appstore.NewSQLiteStore(unmigratedPools)
-	badReg, _ := NewRegistry(badStore)
+	badReg, _ := NewRegistry(RegistryConfig{Store: badStore, PolicyStore: badStore})
 	if err := badReg.Hydrate(ctx); err == nil {
 		t.Fatal("expected Hydrate to fail on unmigrated DB")
 	}
@@ -162,7 +230,7 @@ func TestRegistryHydrationFailurePersistenceAndConcurrentMutations(t *testing.T)
 
 	// 2. DB write failure leaves in-memory Registry and Revision unchanged.
 	fStore := &failingStore{Store: store}
-	reg, _ := NewRegistry(fStore)
+	reg, _ := NewRegistry(RegistryConfig{Store: fStore, PolicyStore: store})
 	_ = reg.Register(PluginDef{
 		Name:           "core",
 		DefaultEnabled: true,
@@ -228,7 +296,7 @@ func TestRegistryHydrationFailurePersistenceAndConcurrentMutations(t *testing.T)
 	}
 	defer reopenedPools.Close()
 	reopenedStore, _ := appstore.NewSQLiteStore(reopenedPools)
-	reg2, _ := NewRegistry(reopenedStore)
+	reg2, _ := NewRegistry(RegistryConfig{Store: reopenedStore, PolicyStore: reopenedStore})
 	_ = reg2.Register(PluginDef{
 		Name:           "core",
 		DefaultEnabled: true,

@@ -7,16 +7,7 @@ import (
 	"fmt"
 
 	"github.com/gotd/td/telegram/updates"
-
-	"github.com/inipew/orvex/internal/store/sqlite"
 )
-
-const bootstrapSchemaSQL = `
-CREATE TABLE IF NOT EXISTS update_bootstrap_state (
-	user_id        INTEGER PRIMARY KEY,
-	init_completed INTEGER NOT NULL CHECK (init_completed IN (0, 1)),
-	initialized_at INTEGER NOT NULL
-);`
 
 // BootstrapStatus classifies the local update checkpoint and bootstrap marker
 // state for a Telegram account.
@@ -47,15 +38,6 @@ var (
 	// ErrBootstrapConflict indicates another bootstrap already committed a marker or checkpoint.
 	ErrBootstrapConflict = errors.New("updatestore: bootstrap baseline conflict (marker or checkpoint already exists)")
 )
-
-// BootstrapMigration returns the Phase 2 updatestore bootstrap marker migration.
-func BootstrapMigration(version int) sqlite.Migration {
-	return sqlite.Migration{
-		Version: version,
-		Name:    "create_update_bootstrap_state_table",
-		SQL:     bootstrapSchemaSQL,
-	}
-}
 
 // IsValidState reports whether st satisfies ORVEX's checkpoint invariants:
 // Pts >= 0, Qts >= 0, Seq >= 0, and Date > 0.

@@ -33,16 +33,16 @@ type WorkItem struct {
 
 // UnpackEnvelope unpacks a tg.UpdatesClass envelope into classified WorkItems
 // while preserving outer EntityContext. If u is *tg.UpdatesTooLong, isTooLong is
-// true and items is nil so it is routed to the explicit control/diagnostic path
-// and never enters Class B shedding.
-func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
+// true. If u is an unknown/unsupported tg.UpdatesClass, unknown is true so
+// Dispatcher can fail closed.
+func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, unknown bool, items []WorkItem) {
 	if u == nil {
-		return false, nil
+		return false, false, nil
 	}
 
 	switch env := u.(type) {
 	case *tg.UpdatesTooLong:
-		return true, nil
+		return true, false, nil
 
 	case *tg.Updates:
 		entities := EntityContext{
@@ -64,7 +64,7 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
 				RawEnvelope: u,
 			})
 		}
-		return false, items
+		return false, false, items
 
 	case *tg.UpdatesCombined:
 		entities := EntityContext{
@@ -87,13 +87,13 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
 				RawEnvelope: u,
 			})
 		}
-		return false, items
+		return false, false, items
 
 	case *tg.UpdateShort:
 		if env.Update == nil {
-			return false, nil
+			return false, false, nil
 		}
-		return false, []WorkItem{{
+		return false, false, []WorkItem{{
 			Class:       classifyUpdate(env.Update),
 			Peer:        extractUpdatePeer(env.Update),
 			Update:      env.Update,
@@ -119,7 +119,7 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
 		if env.UserID == 0 {
 			peer = PeerKey{Kind: PeerGlobal, ID: 0}
 		}
-		return false, []WorkItem{{
+		return false, false, []WorkItem{{
 			Class:       ClassA,
 			Peer:        peer,
 			Update:      upd,
@@ -145,7 +145,7 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
 		if env.ChatID == 0 {
 			peer = PeerKey{Kind: PeerGlobal, ID: 0}
 		}
-		return false, []WorkItem{{
+		return false, false, []WorkItem{{
 			Class:       ClassA,
 			Peer:        peer,
 			Update:      upd,
@@ -164,7 +164,7 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
 			Pts:      env.Pts,
 			PtsCount: env.PtsCount,
 		}
-		return false, []WorkItem{{
+		return false, false, []WorkItem{{
 			Class:       ClassA,
 			Peer:        PeerKey{Kind: PeerGlobal, ID: 0},
 			Update:      upd,
@@ -173,7 +173,7 @@ func UnpackEnvelope(u tg.UpdatesClass) (isTooLong bool, items []WorkItem) {
 		}}
 
 	default:
-		return false, nil
+		return false, true, nil
 	}
 }
 

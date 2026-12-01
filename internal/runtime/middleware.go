@@ -64,7 +64,17 @@ var (
 	ErrUnauthorized = errors.New("runtime: sender is not authorized for this command")
 	// ErrAdminRequired indicates the sender lacks required admin privileges.
 	ErrAdminRequired = errors.New("runtime: admin privileges required")
+	// ErrInvalidCommandPolicy indicates contradictory or invalid CommandPolicy fields.
+	ErrInvalidCommandPolicy = errors.New("runtime: invalid command policy")
 )
+
+// ValidateCommandPolicy checks that policy has no contradictory access flags.
+func ValidateCommandPolicy(policy CommandPolicy) error {
+	if policy.Public && policy.OwnerOnly {
+		return fmt.Errorf("%w: Public and OwnerOnly cannot both be true", ErrInvalidCommandPolicy)
+	}
+	return nil
+}
 
 // RecoveryMW recovers panics inside downstream handlers and converts them to errors.
 func RecoveryMW(logger *zap.Logger) Middleware {
@@ -165,13 +175,19 @@ func ScopeMW(allowed Scope) Middleware {
 func AuthMW(policy CommandPolicy, store PolicyStore) Middleware {
 	return func(next HandlerFunc) HandlerFunc {
 		return func(c *CommandContext) error {
+			if err := ValidateCommandPolicy(policy); err != nil {
+				return err
+			}
 			if c.SenderID == c.SelfID && c.SelfID > 0 {
 				return next(c)
+			}
+			if policy.OwnerOnly {
+				return ErrUnauthorized
 			}
 			if policy.Public {
 				return next(c)
 			}
-			if policy.OwnerOnly || store == nil {
+			if store == nil {
 				return ErrUnauthorized
 			}
 
@@ -183,6 +199,7 @@ func AuthMW(policy CommandPolicy, store PolicyStore) Middleware {
 				return ErrUnauthorized
 			}
 
+			// Always check the canonical command policy.Name (never raw alias text).
 			cmdName := policy.Name
 			if cmdName == "" {
 				cmdName = c.Command

@@ -10,6 +10,7 @@ import (
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
 
+	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/sqlite"
 )
 
@@ -21,7 +22,7 @@ func TestSQLiteStoragePersistenceAndConcurrency(t *testing.T) {
 	}
 	defer pools.Close()
 
-	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{Migration(1)}); err != nil {
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase1()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -88,7 +89,7 @@ func TestBoundedCacheEvictionTTLAndStorageIsolation(t *testing.T) {
 	}
 	defer pools.Close()
 
-	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{Migration(1)}); err != nil {
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase1()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 

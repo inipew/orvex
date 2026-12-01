@@ -14,8 +14,10 @@ import (
 
 const (
 	defaultNumShards          = 8
+	maxNumShards              = 64
 	defaultShardQueueCapacity = 16
 	minShardQueueCapacity     = 4
+	maxShardQueueCapacity     = 1024
 	defaultClassAAckDeadline  = 10 * time.Second
 )
 
@@ -24,21 +26,26 @@ var (
 	ErrDispatcherClosed = errors.New("runtime: dispatcher is closed or not accepting")
 	// ErrShutdownTimeout is returned when Close(ctx) expires before all shard workers exit.
 	ErrShutdownTimeout = errors.New("runtime: timed out waiting for workers to exit")
+	// ErrUnknownUpdatesEnvelope is returned when an unrecognized tg.UpdatesClass envelope arrives.
+	ErrUnknownUpdatesEnvelope = errors.New("runtime: unknown updates envelope type")
 )
 
 // DispatcherMetrics exposes low-cardinality atomic counters for Dispatcher observability.
 type DispatcherMetrics struct {
-	ClassAAdmitted           atomic.Uint64
-	ClassAFailed             atomic.Uint64
-	ClassAAdmissionTimeout   atomic.Uint64
-	ClassAQueueExpired       atomic.Uint64
-	ClassAHandlerTimeout     atomic.Uint64
-	ClassAHandlerError       atomic.Uint64
-	ClassBAdmitted           atomic.Uint64
-	ClassBShed               atomic.Uint64
-	ClassBProcessed          atomic.Uint64
-	ClassBUnknownShed        atomic.Uint64
-	UnexpectedUpdatesTooLong atomic.Uint64
+	ClassAAdmitted            atomic.Uint64
+	ClassAFailed              atomic.Uint64
+	ClassAAdmissionTimeout    atomic.Uint64
+	ClassAQueueExpired        atomic.Uint64
+	ClassAHandlerTimeout      atomic.Uint64
+	ClassAHandlerError        atomic.Uint64
+	ClassADurationNanos       atomic.Uint64
+	ClassBAdmitted            atomic.Uint64
+	ClassBShed                atomic.Uint64
+	ClassBProcessed           atomic.Uint64
+	ClassBUnknownShed         atomic.Uint64
+	UnexpectedUpdatesTooLong  atomic.Uint64
+	UnexpectedEnvelope        atomic.Uint64
+	LastShutdownDurationNanos atomic.Uint64
 }
 
 // DispatcherConfig configures the sharded dual-lane Dispatcher.
@@ -80,11 +87,14 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 	if cfg.NumShards <= 0 {
 		cfg.NumShards = defaultNumShards
 	}
+	if cfg.NumShards > maxNumShards {
+		return nil, fmt.Errorf("runtime: NumShards must be <= %d, got %d", maxNumShards, cfg.NumShards)
+	}
 	if cfg.ShardQueueCapacity == 0 {
 		cfg.ShardQueueCapacity = defaultShardQueueCapacity
 	}
-	if cfg.ShardQueueCapacity < minShardQueueCapacity {
-		return nil, fmt.Errorf("runtime: ShardQueueCapacity must be >= %d, got %d", minShardQueueCapacity, cfg.ShardQueueCapacity)
+	if cfg.ShardQueueCapacity < minShardQueueCapacity || cfg.ShardQueueCapacity > maxShardQueueCapacity {
+		return nil, fmt.Errorf("runtime: ShardQueueCapacity must be in [%d, %d], got %d", minShardQueueCapacity, maxShardQueueCapacity, cfg.ShardQueueCapacity)
 	}
 	if cfg.ClassAAckDeadline <= 0 {
 		cfg.ClassAAckDeadline = defaultClassAAckDeadline
@@ -224,7 +234,16 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 		return ErrDispatcherClosed
 	}
 
-	isTooLong, items := UnpackEnvelope(u)
+	// Start the single shared ClassAAckDeadline BEFORE unpacking/classification
+	// so the entire Handle() call is bounded by ClassAAckDeadline.
+	ackCtx, cancel := context.WithTimeout(ctx, d.cfg.ClassAAckDeadline)
+	defer cancel()
+
+	isTooLong, unknown, items := UnpackEnvelope(u)
+	if unknown {
+		d.metrics.UnexpectedEnvelope.Add(1)
+		return fmt.Errorf("%w: %T", ErrUnknownUpdatesEnvelope, u)
+	}
 	if isTooLong {
 		// Control/recovery signal: never route tg.UpdatesTooLong to Class B shedding.
 		d.metrics.UnexpectedUpdatesTooLong.Add(1)
@@ -254,10 +273,9 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 		return nil
 	}
 
-	// Mixed or pure Class A batch: one shared ClassAAckDeadline for the entire Handle call.
-	ackCtx, cancel := context.WithTimeout(ctx, d.cfg.ClassAAckDeadline)
-	defer cancel()
-
+	// Partial admission failure (e.g. item k+1 fails after items 1..k were
+	// admitted) immediately returns a non-nil error so gotd StopOnApplyError
+	// halts checkpoint advancement for the batch.
 	waitChans := make([]chan error, 0, len(items))
 	for _, item := range items {
 		s := d.shards[item.Peer.ShardIndex(len(d.shards))]
@@ -275,15 +293,24 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	var firstErr error
 	for _, ch := range waitChans {
 		select {
-		case err := <-ch:
-			if err != nil && firstErr == nil {
-				firstErr = err
-			}
 		case <-ackCtx.Done():
 			if firstErr == nil {
 				firstErr = ackCtx.Err()
 			}
+			return firstErr
+		case err := <-ch:
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
+	}
+	// Final deadline check ensures Handle never returns nil if ackCtx expired
+	// concurrently with handler completion.
+	if err := ackCtx.Err(); err != nil {
+		if firstErr != nil {
+			return firstErr
+		}
+		return err
 	}
 	return firstErr
 }
@@ -333,8 +360,10 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 		}
 	}
 
+	start := time.Now()
 	select {
 	case <-closeDone:
+		d.metrics.LastShutdownDurationNanos.Store(uint64(time.Since(start).Nanoseconds()))
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())

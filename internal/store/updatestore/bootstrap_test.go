@@ -9,6 +9,7 @@ import (
 
 	"github.com/gotd/td/telegram/updates"
 
+	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/sqlite"
 )
 
@@ -21,10 +22,7 @@ func openMigratedBootstrapStore(t *testing.T) (*SQLiteStorage, *sqlite.Pools) {
 	}
 	t.Cleanup(func() { _ = pools.Close() })
 
-	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{
-		Migration(1),
-		BootstrapMigration(2),
-	}); err != nil {
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase2()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 

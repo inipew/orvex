@@ -15,26 +15,6 @@ import (
 
 var _ peers.Storage = (*SQLiteStorage)(nil)
 
-// SchemaMigrations returns the SQLite migrations required by peerstore.
-// Versions are shared across the Phase 1 SQLite database when applied via
-// sqlite.Migrate; callers may also initialize via EnsureSchema.
-const peerSchemaSQL = `
-CREATE TABLE IF NOT EXISTS peer_records (
-	prefix      TEXT NOT NULL,
-	peer_id     INTEGER NOT NULL,
-	access_hash INTEGER NOT NULL,
-	PRIMARY KEY (prefix, peer_id)
-);
-CREATE TABLE IF NOT EXISTS peer_phones (
-	phone   TEXT PRIMARY KEY,
-	prefix  TEXT NOT NULL,
-	peer_id INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS peer_contacts_hash (
-	id   INTEGER PRIMARY KEY CHECK (id = 1),
-	hash INTEGER NOT NULL
-);`
-
 // SQLiteStorage persists peer identities and access hashes in SQLite without
 // arbitrary LRU eviction.
 type SQLiteStorage struct {
@@ -42,22 +22,12 @@ type SQLiteStorage struct {
 }
 
 // NewSQLiteStorage constructs a persistent peers.Storage backed by pools.
-// Callers must run sqlite.Migrate with peerstore.Migration before using it.
+// Callers must run sqlite.Migrate with migrations.Phase1() or Phase2() before using it.
 func NewSQLiteStorage(pools *sqlite.Pools) (*SQLiteStorage, error) {
 	if pools == nil || pools.Writer == nil || pools.Reader == nil {
 		return nil, errors.New("peerstore: pools must not be nil")
 	}
 	return &SQLiteStorage{pools: pools}, nil
-}
-
-// Migration returns the Phase 1 peerstore schema migration for unified
-// migration runners.
-func Migration(version int) sqlite.Migration {
-	return sqlite.Migration{
-		Version: version,
-		Name:    "create_peerstore_tables",
-		SQL:     peerSchemaSQL,
-	}
 }
 
 // Save persists or updates a peer access hash.

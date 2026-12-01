@@ -22,21 +22,6 @@ var (
 	ErrStateNotFound = errors.New("updatestore: user state not found")
 )
 
-const updateSchemaSQL = `
-CREATE TABLE IF NOT EXISTS update_state (
-	user_id INTEGER PRIMARY KEY,
-	pts     INTEGER NOT NULL,
-	qts     INTEGER NOT NULL,
-	date    INTEGER NOT NULL,
-	seq     INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS update_channel_pts (
-	user_id    INTEGER NOT NULL,
-	channel_id INTEGER NOT NULL,
-	pts        INTEGER NOT NULL,
-	PRIMARY KEY (user_id, channel_id)
-);`
-
 // SQLiteStorage persists update state and per-channel pts in SQLite.
 type SQLiteStorage struct {
 	pools       *sqlite.Pools
@@ -44,21 +29,12 @@ type SQLiteStorage struct {
 }
 
 // NewSQLiteStorage creates a SQLiteStorage backed by pools.
-// Callers must run sqlite.Migrate with updatestore.Migration before using it.
+// Callers must run sqlite.Migrate with migrations.Phase1() or Phase2() before using it.
 func NewSQLiteStorage(pools *sqlite.Pools) (*SQLiteStorage, error) {
 	if pools == nil || pools.Writer == nil || pools.Reader == nil {
 		return nil, errors.New("updatestore: pools must not be nil")
 	}
 	return &SQLiteStorage{pools: pools}, nil
-}
-
-// Migration returns the Phase 1 updatestore schema migration.
-func Migration(version int) sqlite.Migration {
-	return sqlite.Migration{
-		Version: version,
-		Name:    "create_updatestore_tables",
-		SQL:     updateSchemaSQL,
-	}
 }
 
 func (s *SQLiteStorage) GetState(ctx context.Context, userID int64) (updates.State, bool, error) {

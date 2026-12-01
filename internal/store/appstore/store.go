@@ -13,8 +13,19 @@ import (
 	"github.com/inipew/orvex/internal/store/sqlite"
 )
 
-// ErrPluginNotFound is returned when setting config for an unregistered/missing plugin row.
-var ErrPluginNotFound = errors.New("appstore: plugin not found")
+const (
+	// MaxConfigKeyBytes bounds plugin_config keys to prevent unbounded storage growth.
+	MaxConfigKeyBytes = 128
+	// MaxConfigValueBytes bounds plugin_config values (16 KiB).
+	MaxConfigValueBytes = 16 * 1024
+)
+
+var (
+	// ErrPluginNotFound is returned when setting config for an unregistered/missing plugin row.
+	ErrPluginNotFound = errors.New("appstore: plugin not found")
+	// ErrConfigTooLarge is returned when a plugin config key or value exceeds size bounds.
+	ErrConfigTooLarge = errors.New("appstore: plugin config key or value exceeds size limit")
+)
 
 var _ runtime.PolicyStore = (*SQLiteStore)(nil)
 
@@ -312,13 +323,17 @@ func (s *SQLiteStore) ListSudoCommands(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+func isValidChatPeer(peer runtime.PeerKey) bool {
+	return (peer.Kind == runtime.PeerUser || peer.Kind == runtime.PeerChat || peer.Kind == runtime.PeerChannel) && peer.ID > 0
+}
+
 // DisableChat marks peer as disabled for non-owner commands.
 func (s *SQLiteStore) DisableChat(ctx context.Context, peer runtime.PeerKey, nowUnix int64) error {
 	if ctx == nil {
 		return errors.New("appstore: ctx must not be nil")
 	}
-	if peer.Kind == runtime.PeerUnknown {
-		return errors.New("appstore: peer kind must not be PeerUnknown")
+	if !isValidChatPeer(peer) {
+		return errors.New("appstore: invalid chat peer")
 	}
 	_, err := s.pools.Writer.ExecContext(ctx,
 		`INSERT INTO disabled_chats (peer_kind, peer_id, disabled_at) VALUES (?, ?, ?)
@@ -336,8 +351,8 @@ func (s *SQLiteStore) EnableChat(ctx context.Context, peer runtime.PeerKey) erro
 	if ctx == nil {
 		return errors.New("appstore: ctx must not be nil")
 	}
-	if peer.Kind == runtime.PeerUnknown {
-		return errors.New("appstore: peer kind must not be PeerUnknown")
+	if !isValidChatPeer(peer) {
+		return errors.New("appstore: invalid chat peer")
 	}
 	if _, err := s.pools.Writer.ExecContext(ctx,
 		`DELETE FROM disabled_chats WHERE peer_kind = ? AND peer_id = ?`,
@@ -409,6 +424,9 @@ func (s *SQLiteStore) SetPluginConfig(ctx context.Context, pluginName, key, valu
 	}
 	if key == "" {
 		return errors.New("appstore: config key must not be empty")
+	}
+	if len(key) > MaxConfigKeyBytes || len(value) > MaxConfigValueBytes {
+		return ErrConfigTooLarge
 	}
 
 	tx, err := s.pools.Writer.BeginTx(ctx, nil)

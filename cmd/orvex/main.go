@@ -56,7 +56,11 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("init appstore: %w", err)
 	}
 
-	registry, err := plugins.NewRegistry(appStore)
+	registry, err := plugins.NewRegistry(plugins.RegistryConfig{
+		Store:       appStore,
+		PolicyStore: appStore,
+		Logger:      logger,
+	})
 	if err != nil {
 		return fmt.Errorf("init plugin registry: %w", err)
 	}

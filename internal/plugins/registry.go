@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/inipew/orvex/internal/runtime"
 )
 
@@ -42,6 +44,15 @@ type Store interface {
 	SetPluginConfig(ctx context.Context, pluginName, key, value string, nowUnix int64) error
 }
 
+// RegistryConfig configures a compile-time Registry and its authoritative
+// middleware invocation pipeline.
+type RegistryConfig struct {
+	Store       Store
+	PolicyStore runtime.PolicyStore
+	AdminCache  *runtime.AdminCache
+	Logger      *zap.Logger
+}
+
 // CommandDef defines a compile-time command binding owned by a plugin.
 type CommandDef struct {
 	Name    string
@@ -51,20 +62,29 @@ type CommandDef struct {
 	Handler runtime.HandlerFunc
 }
 
+// CommandMeta is an immutable metadata-only lookup result (no raw Handler is
+// exposed outside Registry, ensuring all invocations pass through Middleware).
+type CommandMeta struct {
+	Name    string
+	Aliases []string
+	Flags   []runtime.FlagSpec
+	Policy  runtime.CommandPolicy
+}
+
+// ResolvedCommand is an immutable metadata lookup result returned by LookupCommand.
+type ResolvedCommand struct {
+	PluginName string
+	Enabled    bool
+	Command    CommandMeta
+	Config     map[string]string
+}
+
 // PluginDef defines a compile-time plugin and its commands.
 type PluginDef struct {
 	Name           string
 	Description    string
 	DefaultEnabled bool
 	Commands       []CommandDef
-}
-
-// ResolvedCommand is an immutable lookup result returned by LookupCommand.
-type ResolvedCommand struct {
-	PluginName string
-	Enabled    bool
-	Command    CommandDef
-	Config     map[string]string
 }
 
 // PluginSnapshot is an immutable snapshot of a registered plugin's runtime state.
@@ -84,14 +104,18 @@ type pluginEntry struct {
 
 type commandBinding struct {
 	pluginName string
-	cmd        CommandDef
+	meta       CommandMeta
+	wrapped    runtime.HandlerFunc
 }
 
 // Registry is the compile-time plugin index hydrated from appstore at startup.
-// All persist-plus-publish mutations are serialized by mutationMu with a
-// monotonically increasing revision so SQLite and Registry never diverge.
+// All command invocations execute through the single pre-composed middleware
+// pipeline, and all persist-plus-publish mutations are serialized by mutationMu.
 type Registry struct {
-	store Store
+	store       Store
+	policyStore runtime.PolicyStore
+	adminCache  *runtime.AdminCache
+	logger      *zap.Logger
 
 	mutationMu sync.Mutex
 
@@ -102,20 +126,24 @@ type Registry struct {
 	commands map[string]commandBinding
 }
 
-// NewRegistry constructs a Registry backed by durable store.
-func NewRegistry(store Store) (*Registry, error) {
-	if store == nil {
+// NewRegistry validates cfg and constructs a Registry backed by durable store.
+func NewRegistry(cfg RegistryConfig) (*Registry, error) {
+	if cfg.Store == nil {
 		return nil, errors.New("plugins: store must not be nil")
 	}
 	return &Registry{
-		store:    store,
-		plugins:  make(map[string]*pluginEntry),
-		commands: make(map[string]commandBinding),
+		store:       cfg.Store,
+		policyStore: cfg.PolicyStore,
+		adminCache:  cfg.AdminCache,
+		logger:      cfg.Logger,
+		plugins:     make(map[string]*pluginEntry),
+		commands:    make(map[string]commandBinding),
 	}, nil
 }
 
-// Register adds a compile-time plugin definition and validates all primary
-// commands and aliases against existing registrations.
+// Register adds a compile-time plugin definition, validates all command
+// policies, flags, primary names, and aliases, and composes the authoritative
+// middleware chain for each command.
 func (r *Registry) Register(def PluginDef) error {
 	if r == nil {
 		return errors.New("plugins: registry is nil")
@@ -150,6 +178,17 @@ func (r *Registry) Register(def PluginDef) error {
 		if rawCmd.Handler == nil {
 			return fmt.Errorf("plugins: command %q handler must not be nil", primary)
 		}
+		if err := runtime.ValidateFlagSpecs(rawCmd.Flags); err != nil {
+			return fmt.Errorf("plugins: command %q: %w", primary, err)
+		}
+		if err := runtime.ValidateCommandPolicy(rawCmd.Policy); err != nil {
+			return fmt.Errorf("plugins: command %q: %w", primary, err)
+		}
+		if rawCmd.Policy.Name != "" && strings.ToLower(strings.TrimSpace(rawCmd.Policy.Name)) != primary {
+			return fmt.Errorf("%w: policy name %q does not match canonical command %q",
+				runtime.ErrInvalidCommandPolicy, rawCmd.Policy.Name, primary)
+		}
+
 		if _, dup := r.commands[primary]; dup {
 			return fmt.Errorf("%w: %s", ErrDuplicateCommand, primary)
 		}
@@ -174,19 +213,30 @@ func (r *Registry) Register(def PluginDef) error {
 			copiedAliases = append(copiedAliases, alias)
 		}
 
+		policy := rawCmd.Policy
+		policy.Name = primary // Canonical primary identity for sudo/auth checks.
+
 		cmdCopy := CommandDef{
 			Name:    primary,
 			Aliases: copiedAliases,
 			Flags:   slices.Clone(rawCmd.Flags),
-			Policy:  rawCmd.Policy,
+			Policy:  policy,
 			Handler: rawCmd.Handler,
-		}
-		if cmdCopy.Policy.Name == "" {
-			cmdCopy.Policy.Name = primary
 		}
 		copiedCmds = append(copiedCmds, cmdCopy)
 
-		binding := commandBinding{pluginName: name, cmd: cmdCopy}
+		meta := CommandMeta{
+			Name:    primary,
+			Aliases: copiedAliases,
+			Flags:   cmdCopy.Flags,
+			Policy:  policy,
+		}
+		wrapped := runtime.BuildCommandChain(policy, r.policyStore, r.adminCache, r.logger, rawCmd.Handler)
+		binding := commandBinding{
+			pluginName: name,
+			meta:       meta,
+			wrapped:    wrapped,
+		}
 		stagedCmds[primary] = binding
 		for _, alias := range copiedAliases {
 			stagedCmds[alias] = binding
@@ -281,7 +331,8 @@ func (r *Registry) Revision() uint64 {
 	return r.revision
 }
 
-// LookupCommand resolves a primary command or alias and returns a defensive copy.
+// LookupCommand resolves a primary command or alias and returns a defensive
+// metadata copy (never exposing raw Handler).
 func (r *Registry) LookupCommand(nameOrAlias string) (ResolvedCommand, bool) {
 	if r == nil {
 		return ResolvedCommand{}, false
@@ -299,20 +350,20 @@ func (r *Registry) LookupCommand(nameOrAlias string) (ResolvedCommand, bool) {
 		return ResolvedCommand{}, false
 	}
 	ent := r.plugins[binding.pluginName]
-	cmdCopy := binding.cmd
-	cmdCopy.Aliases = slices.Clone(binding.cmd.Aliases)
-	cmdCopy.Flags = slices.Clone(binding.cmd.Flags)
+	metaCopy := binding.meta
+	metaCopy.Aliases = slices.Clone(binding.meta.Aliases)
+	metaCopy.Flags = slices.Clone(binding.meta.Flags)
 
 	return ResolvedCommand{
 		PluginName: binding.pluginName,
 		Enabled:    ent.enabled,
-		Command:    cmdCopy,
+		Command:    metaCopy,
 		Config:     maps.Clone(ent.config),
 	}, true
 }
 
-// ExecuteCommand dispatches cmdCtx to its registered command handler only if
-// the Registry is hydrated and the owning plugin is enabled.
+// ExecuteCommand is the single authoritative command invocation path: it
+// enforces hydration, plugin enabled state, and the full middleware pipeline.
 func (r *Registry) ExecuteCommand(cmdCtx *runtime.CommandContext) error {
 	if r == nil {
 		return errors.New("plugins: registry is nil")
@@ -337,10 +388,10 @@ func (r *Registry) ExecuteCommand(cmdCtx *runtime.CommandContext) error {
 		r.mu.RUnlock()
 		return fmt.Errorf("%w: %s", ErrPluginDisabled, binding.pluginName)
 	}
-	handler := binding.cmd.Handler
+	wrapped := binding.wrapped
 	r.mu.RUnlock()
 
-	return handler(cmdCtx)
+	return wrapped(cmdCtx)
 }
 
 // EnablePlugin persists enabled=true to appstore first, then atomically

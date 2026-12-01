@@ -2,8 +2,8 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"sync"
+	"time"
 )
 
 type queuedClassA struct {
@@ -187,11 +187,27 @@ func (s *shard) executeClassA(
 	}
 
 	// Combine workerCtx cancellation with item.ackCtx deadline without leaking goroutines.
+	start := time.Now()
 	execCtx, cancel := context.WithCancel(item.ackCtx)
 	stopWorkerLink := context.AfterFunc(workerCtx, cancel)
 	err := handler(execCtx, item.work)
 	stopWorkerLink()
 	cancel()
+	metrics.ClassADurationNanos.Add(uint64(time.Since(start).Nanoseconds()))
+
+	// Even if handler ignored cancellation and returned nil, never acknowledge
+	// success after ackCtx expired or workerCtx was cancelled.
+	if ctxErr := item.ackCtx.Err(); ctxErr != nil {
+		metrics.ClassAFailed.Add(1)
+		metrics.ClassAHandlerTimeout.Add(1)
+		item.done <- ctxErr
+		return
+	}
+	if workerCtx.Err() != nil {
+		metrics.ClassAFailed.Add(1)
+		item.done <- ErrDispatcherClosed
+		return
+	}
 
 	if err == nil {
 		item.done <- nil
@@ -199,11 +215,6 @@ func (s *shard) executeClassA(
 	}
 
 	metrics.ClassAFailed.Add(1)
-	if (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) &&
-		(item.ackCtx.Err() != nil || workerCtx.Err() != nil) {
-		metrics.ClassAHandlerTimeout.Add(1)
-	} else {
-		metrics.ClassAHandlerError.Add(1)
-	}
+	metrics.ClassAHandlerError.Add(1)
 	item.done <- err
 }

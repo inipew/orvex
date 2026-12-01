@@ -52,13 +52,46 @@ var (
 	ErrDuplicateFlag = errors.New("runtime: duplicate command flag")
 	// ErrMissingFlagValue indicates a string-valued flag lacked its value argument.
 	ErrMissingFlagValue = errors.New("runtime: missing value for command flag")
+	// ErrInvalidFlagSpec indicates a command declared duplicate or invalid FlagSpec definitions.
+	ErrInvalidFlagSpec = errors.New("runtime: invalid flag specification")
 )
+
+// ValidateFlagSpecs verifies that all FlagSpec entries have non-empty unique
+// names, unique short names (when non-empty), and a valid FlagKind.
+func ValidateFlagSpecs(specs []FlagSpec) error {
+	names := make(map[string]struct{}, len(specs))
+	shorts := make(map[string]struct{}, len(specs))
+	for i, sp := range specs {
+		if sp.Name == "" {
+			return fmt.Errorf("%w: flag[%d] name must not be empty", ErrInvalidFlagSpec, i)
+		}
+		if _, dup := names[sp.Name]; dup {
+			return fmt.Errorf("%w: duplicate flag name %q", ErrInvalidFlagSpec, sp.Name)
+		}
+		names[sp.Name] = struct{}{}
+
+		if sp.Short != "" {
+			if _, dup := shorts[sp.Short]; dup {
+				return fmt.Errorf("%w: duplicate short flag %q", ErrInvalidFlagSpec, sp.Short)
+			}
+			shorts[sp.Short] = struct{}{}
+		}
+
+		if sp.Kind != FlagBool && sp.Kind != FlagString {
+			return fmt.Errorf("%w: unknown FlagKind %d for flag %q", ErrInvalidFlagSpec, sp.Kind, sp.Name)
+		}
+	}
+	return nil
+}
 
 // ParseCommand matches rawText against prefixes (longest-prefix match),
 // tokenizes quoted arguments in pure Go, and validates flags against specs.
 func ParseCommand(rawText string, prefixes []string, specs []FlagSpec) (ParseResult, error) {
 	if len(prefixes) == 0 {
 		return ParseResult{}, errors.New("runtime: prefixes must not be empty")
+	}
+	if err := ValidateFlagSpecs(specs); err != nil {
+		return ParseResult{}, err
 	}
 
 	trimmed := strings.TrimSpace(rawText)
