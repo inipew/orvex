@@ -372,3 +372,67 @@ func TestRegistryHydrateFailsOnLegacyOverLimitConfig(t *testing.T) {
 		t.Fatalf("expected registry to remain unhydrated after failed Hydrate, got %v", err)
 	}
 }
+
+func TestRegistryListCommandsCanonicalDefensiveNoConfig(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := openRegistryDeps(t)
+
+	reg, err := NewRegistry(RegistryConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if err := reg.Register(PluginDef{
+		Name:           "alpha",
+		DefaultEnabled: true,
+		Commands: []CommandDef{
+			{
+				Name:        "zeta",
+				Aliases:     []string{"z1", "z2"},
+				Description: "zeta desc",
+				Usage:       "zeta [arg]",
+				Hidden:      true,
+				Flags:       []runtime.FlagSpec{{Name: "flag", Short: "f", Kind: runtime.FlagBool}},
+				Policy:      runtime.CommandPolicy{Name: "zeta", AllowedScopes: runtime.ScopeAll, OwnerOnly: true},
+				Handler:     func(*runtime.CommandContext) error { return nil },
+			},
+			{
+				Name:        "alpha",
+				Aliases:     []string{"a1"},
+				Description: "alpha desc",
+				Usage:       "alpha",
+				Policy:      runtime.CommandPolicy{Name: "alpha", AllowedScopes: runtime.ScopeAll, Public: true},
+				Handler:     func(*runtime.CommandContext) error { return nil },
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := reg.Hydrate(ctx); err != nil {
+		t.Fatalf("Hydrate: %v", err)
+	}
+	if err := reg.SetPluginConfig(ctx, "alpha", "api_secret", "super-secret-value"); err != nil {
+		t.Fatalf("SetPluginConfig: %v", err)
+	}
+
+	list := reg.ListCommands()
+	if len(list) != 2 {
+		t.Fatalf("ListCommands len = %d, want 2 (no duplicate alias entries)", len(list))
+	}
+	if list[0].Command.Name != "alpha" || list[1].Command.Name != "zeta" {
+		t.Fatalf("ListCommands order = [%s, %s], want [alpha, zeta]", list[0].Command.Name, list[1].Command.Name)
+	}
+	if list[0].Config != nil || list[1].Config != nil {
+		t.Fatalf("ListCommands must leave Config nil, got %+v / %+v", list[0].Config, list[1].Config)
+	}
+	if list[1].Command.Description != "zeta desc" || list[1].Command.Usage != "zeta [arg]" || !list[1].Command.Hidden {
+		t.Fatalf("metadata not preserved: %+v", list[1].Command)
+	}
+
+	// Mutating returned slices must not affect Registry internal state.
+	list[1].Command.Aliases[0] = "mutated"
+	list[1].Command.Flags[0].Name = "mutated"
+	again := reg.ListCommands()
+	if again[1].Command.Aliases[0] != "z1" || again[1].Command.Flags[0].Name != "flag" {
+		t.Fatalf("ListCommands returned non-defensive slice: %+v", again[1].Command)
+	}
+}

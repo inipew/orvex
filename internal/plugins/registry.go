@@ -55,20 +55,26 @@ type RegistryConfig struct {
 
 // CommandDef defines a compile-time command binding owned by a plugin.
 type CommandDef struct {
-	Name    string
-	Aliases []string
-	Flags   []runtime.FlagSpec
-	Policy  runtime.CommandPolicy
-	Handler runtime.HandlerFunc
+	Name        string
+	Aliases     []string
+	Description string
+	Usage       string
+	Hidden      bool
+	Flags       []runtime.FlagSpec
+	Policy      runtime.CommandPolicy
+	Handler     runtime.HandlerFunc
 }
 
 // CommandMeta is an immutable metadata-only lookup result (no raw Handler is
 // exposed outside Registry, ensuring all invocations pass through Middleware).
 type CommandMeta struct {
-	Name    string
-	Aliases []string
-	Flags   []runtime.FlagSpec
-	Policy  runtime.CommandPolicy
+	Name        string
+	Aliases     []string
+	Description string
+	Usage       string
+	Hidden      bool
+	Flags       []runtime.FlagSpec
+	Policy      runtime.CommandPolicy
 }
 
 // ResolvedCommand is an immutable metadata lookup result returned by LookupCommand.
@@ -228,19 +234,25 @@ func (r *Registry) Register(def PluginDef) error {
 		policy.Name = primary // Canonical primary identity for sudo/auth checks.
 
 		cmdCopy := CommandDef{
-			Name:    primary,
-			Aliases: copiedAliases,
-			Flags:   slices.Clone(rawCmd.Flags),
-			Policy:  policy,
-			Handler: rawCmd.Handler,
+			Name:        primary,
+			Aliases:     copiedAliases,
+			Description: rawCmd.Description,
+			Usage:       rawCmd.Usage,
+			Hidden:      rawCmd.Hidden,
+			Flags:       slices.Clone(rawCmd.Flags),
+			Policy:      policy,
+			Handler:     rawCmd.Handler,
 		}
 		copiedCmds = append(copiedCmds, cmdCopy)
 
 		meta := CommandMeta{
-			Name:    primary,
-			Aliases: copiedAliases,
-			Flags:   cmdCopy.Flags,
-			Policy:  policy,
+			Name:        primary,
+			Aliases:     copiedAliases,
+			Description: rawCmd.Description,
+			Usage:       rawCmd.Usage,
+			Hidden:      rawCmd.Hidden,
+			Flags:       cmdCopy.Flags,
+			Policy:      policy,
 		}
 		wrapped := runtime.BuildCommandChain(policy, r.policyStore, r.adminCache, r.logger, rawCmd.Handler)
 		binding := commandBinding{
@@ -371,6 +383,38 @@ func (r *Registry) LookupCommand(nameOrAlias string) (ResolvedCommand, bool) {
 		Command:    metaCopy,
 		Config:     maps.Clone(ent.config),
 	}, true
+}
+
+// ListCommands returns a sorted defensive copy of all registered canonical
+// primary commands (excluding duplicate alias entries). Config is intentionally
+// left nil so help/metadata consumers never receive plugin configuration.
+func (r *Registry) ListCommands() []ResolvedCommand {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	out := make([]ResolvedCommand, 0, len(r.plugins))
+	for key, binding := range r.commands {
+		if key != binding.meta.Name {
+			continue
+		}
+		ent := r.plugins[binding.pluginName]
+		metaCopy := binding.meta
+		metaCopy.Aliases = slices.Clone(binding.meta.Aliases)
+		metaCopy.Flags = slices.Clone(binding.meta.Flags)
+		out = append(out, ResolvedCommand{
+			PluginName: binding.pluginName,
+			Enabled:    ent.enabled,
+			Command:    metaCopy,
+			Config:     nil,
+		})
+	}
+	r.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Command.Name < out[j].Command.Name
+	})
+	return out
 }
 
 // ExecuteCommand is the single authoritative command invocation path: it
