@@ -48,7 +48,9 @@ type DispatcherConfig struct {
 	ClassAAckDeadline  time.Duration
 	ClassAHandler      func(context.Context, WorkItem) error
 	Logger             *zap.Logger
-	OnReadyChange      func(accepting bool)
+	// OnReadyChange is invoked outside Dispatcher locks on Start/Close transitions.
+	// Callbacks must not assume any Dispatcher lock is held and may re-enter Dispatcher.
+	OnReadyChange func(accepting bool)
 }
 
 // Dispatcher routes Telegram updates across bounded dual-lane shards.
@@ -66,12 +68,6 @@ type Dispatcher struct {
 	wg        sync.WaitGroup
 	closeDone chan struct{}
 	closeOnce sync.Once
-
-	// readyMu serializes external OnReadyChange callbacks outside d.mu,
-	// using monotonic readyRev/publishedRev so a delayed Start(true) callback
-	// can never overwrite a winning Close(false) publication.
-	readyMu      sync.Mutex
-	publishedRev uint64
 }
 
 // NewDispatcher validates cfg and constructs a bounded sharded Dispatcher.
@@ -108,13 +104,31 @@ func (d *Dispatcher) publishReadiness(rev uint64, accepting bool) {
 	if d.cfg.OnReadyChange == nil {
 		return
 	}
-	d.readyMu.Lock()
-	defer d.readyMu.Unlock()
-	if rev <= d.publishedRev {
+	if !accepting {
+		d.cfg.OnReadyChange(false)
 		return
 	}
-	d.publishedRev = rev
-	d.cfg.OnReadyChange(accepting)
+
+	// Check under d.mu before invoking callback: if Close already won the
+	// lifecycle transition, suppress OnReadyChange(true) completely.
+	d.mu.Lock()
+	active := !d.closed && d.accepting && d.readyRev == rev
+	d.mu.Unlock()
+	if !active {
+		return
+	}
+
+	// Invoke callback with NO Dispatcher mutex held (re-entrant safe).
+	d.cfg.OnReadyChange(true)
+
+	// If Close won while OnReadyChange(true) was executing, reconcile external
+	// readiness back to false so Start cannot leave external readiness true.
+	d.mu.Lock()
+	superseded := d.closed || !d.accepting || d.readyRev != rev
+	d.mu.Unlock()
+	if superseded {
+		d.cfg.OnReadyChange(false)
+	}
 }
 
 // Start spawns the fixed NumShards worker goroutines and sets DispatcherAccepting = true.

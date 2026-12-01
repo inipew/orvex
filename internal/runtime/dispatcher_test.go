@@ -584,7 +584,13 @@ func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
 		t.Fatalf("NewDispatcher: %v", err)
 	}
 
-	// Simulate Start(rev=1) delayed until after Close(rev=2) publishes false.
+	// Simulate Start(rev=1) delayed until after Close(rev=2) won the lifecycle transition.
+	d.mu.Lock()
+	d.started = true
+	d.closed = true
+	d.accepting = false
+	d.readyRev = 2
+	d.mu.Unlock()
 	d.publishReadiness(2, false)
 	d.publishReadiness(1, true)
 
@@ -659,5 +665,93 @@ func TestDispatcherStartCloseReadinessOrdering(t *testing.T) {
 		if ds.IsAccepting() || rState.Load() {
 			t.Fatalf("iter %d: expected accepting=false and extReady=false, got (%v, %v)", i, ds.IsAccepting(), rState.Load())
 		}
+	}
+}
+
+func TestDispatcherReadinessReentrantCloseAndBoundedTimeout(t *testing.T) {
+	// 1. Re-entrant Close() inside OnReadyChange(true) must not deadlock, and
+	// final internal + external readiness must both be false.
+	var reentrantDisp *Dispatcher
+	var extReady atomic.Bool
+	var closeErr error
+
+	d, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAHandler:      func(context.Context, WorkItem) error { return nil },
+		OnReadyChange: func(accepting bool) {
+			extReady.Store(accepting)
+			if accepting {
+				closeErr = reentrantDisp.Close(context.Background())
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	reentrantDisp = d
+
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if closeErr != nil {
+		t.Fatalf("re-entrant Close = %v, want nil", closeErr)
+	}
+	if d.IsAccepting() || extReady.Load() {
+		t.Fatalf("expected both IsAccepting and extReady false after re-entrant Close, got (%v, %v)", d.IsAccepting(), extReady.Load())
+	}
+
+	// 2. Close(ctx) with bounded deadline must NOT hang on a blocked Start callback
+	// and must return ErrShutdownTimeout if a worker is blocked.
+	cbEntered := make(chan struct{})
+	cbRelease := make(chan struct{})
+	workerEntered := make(chan struct{})
+	workerRelease := make(chan struct{})
+
+	d2, err := NewDispatcher(DispatcherConfig{
+		NumShards:          1,
+		ShardQueueCapacity: 4,
+		ClassAAckDeadline:  5 * time.Second,
+		ClassAHandler: func(_ context.Context, _ WorkItem) error {
+			close(workerEntered)
+			<-workerRelease
+			return nil
+		},
+		OnReadyChange: func(accepting bool) {
+			if accepting {
+				close(cbEntered)
+				<-cbRelease
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher d2: %v", err)
+	}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- d2.Start() }()
+	<-cbEntered
+
+	// Enqueue an item directly while worker is running (Handle checks accepting==true).
+	handleDone := make(chan error, 1)
+	go func() {
+		handleDone <- d2.Handle(context.Background(), &tg.UpdateShortMessage{ID: 1, UserID: 1, Message: "hold"})
+	}()
+	<-workerEntered
+
+	// Close with expired ctx while Start's OnReadyChange(true) AND worker are both blocked:
+	// Close must return ErrShutdownTimeout immediately without blocking on OnReadyChange(true).
+	shortCtx, shortCancel := context.WithCancel(context.Background())
+	shortCancel()
+	if err := d2.Close(shortCtx); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("Close(shortCtx) = %v, want ErrShutdownTimeout", err)
+	}
+
+	close(cbRelease)
+	close(workerRelease)
+	<-startDone
+	<-handleDone
+	if err := d2.Close(context.Background()); err != nil {
+		t.Fatalf("final d2.Close = %v, want nil", err)
 	}
 }
