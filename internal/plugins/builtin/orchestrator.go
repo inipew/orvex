@@ -95,9 +95,12 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 
 		if isOwner {
-			// Clear AFK on any owner activity except the .afk command itself.
-			if cmdName != "afk" && cfg.AFK != nil {
-				cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+			if cfg.AFK != nil {
+				cfg.AFK.RecordOwnerMessage(w.Peer, msg.ID)
+				// Clear AFK on any owner activity except the .afk command itself.
+				if cmdName != "afk" {
+					cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+				}
 			}
 		} else {
 			// Incoming private message: PM Permit runs BEFORE command execution or AFK.
@@ -145,12 +148,34 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 
 		// Passive AFK auto-reply for non-owner, non-command messages.
 		if !isOwner && !isBot && cfg.AFK != nil {
-			if w.Peer.Kind == runtime.PeerUser || ((w.Peer.Kind == runtime.PeerChat || w.Peer.Kind == runtime.PeerChannel) && msg.Mentioned) {
+			if w.Peer.Kind == runtime.PeerUser || ((w.Peer.Kind == runtime.PeerChat || w.Peer.Kind == runtime.PeerChannel) && isMentionOrReplyToOwner(msg, w.Peer, cfg.SelfID, cfg.AFK)) {
 				return cfg.AFK.OnIncomingMessage(ctx, cfg.SelfID, w.Peer, getResponder)
 			}
 		}
 		return nil
 	}, nil
+}
+
+func isMentionOrReplyToOwner(msg *tg.Message, peer runtime.PeerKey, selfID int64, afk *AFKController) bool {
+	if msg == nil {
+		return false
+	}
+	if msg.Mentioned {
+		return true
+	}
+	hdr, ok := msg.ReplyTo.(*tg.MessageReplyHeader)
+	if !ok || hdr == nil {
+		return false
+	}
+	if selfID > 0 {
+		if fromUser, ok := hdr.ReplyFrom.FromID.(*tg.PeerUser); ok && fromUser != nil && fromUser.UserID == selfID {
+			return true
+		}
+		if toPeer, ok := hdr.ReplyToPeerID.(*tg.PeerUser); ok && toPeer != nil && toPeer.UserID == selfID {
+			return true
+		}
+	}
+	return hdr.ReplyToMsgID > 0 && afk != nil && afk.IsOwnerMessage(peer, hdr.ReplyToMsgID)
 }
 
 func resolveInputPeer(

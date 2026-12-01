@@ -376,7 +376,8 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 	nextWarns := cur.WarnCount + 1
 	nextStatus := PMStatusPending
 	nextExpires := nowUnix + int64(ttl.Seconds())
-	if nextWarns >= maxWarns {
+	if nextWarns > maxWarns {
+		nextWarns = maxWarns
 		nextStatus = PMStatusBlocked
 		nextExpires = 0
 	} else if nextExpires <= 0 {

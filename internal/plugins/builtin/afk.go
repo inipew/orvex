@@ -20,6 +20,8 @@ const (
 	MaxAFKCooldownEntries = 256
 	// DefaultAFKCooldownTTL suppresses repeated AFK replies to the same peer.
 	DefaultAFKCooldownTTL = 5 * time.Minute
+	// MaxOwnerMsgCacheEntries bounds tracked owner message IDs for reply-to-owner AFK detection.
+	MaxOwnerMsgCacheEntries = 512
 )
 
 // AFKStore is the narrow persistence contract required by the AFK plugin
@@ -28,6 +30,17 @@ type AFKStore interface {
 	SetAFK(ctx context.Context, ownerUserID int64, reason string, nowUnix int64) (appstore.AFKState, error)
 	GetAFK(ctx context.Context, ownerUserID int64) (appstore.AFKState, error)
 	ClearAFKIfEnabled(ctx context.Context, ownerUserID int64, nowUnix int64) (bool, error)
+}
+
+type afkCooldownEntry struct {
+	sentAt   time.Time
+	inFlight bool
+	gen      uint64
+}
+
+type ownerMsgKey struct {
+	peer  runtime.PeerKey
+	msgID int
 }
 
 // AFKController coordinates the AFK command and bounded passive AFK replies.
@@ -39,7 +52,12 @@ type AFKController struct {
 	logger   *zap.Logger
 
 	mu       sync.Mutex
-	lastSent map[runtime.PeerKey]time.Time
+	nextGen  uint64
+	lastSent map[runtime.PeerKey]afkCooldownEntry
+
+	ownerMu       sync.Mutex
+	ownerMsgRing  []ownerMsgKey
+	ownerMsgIndex map[ownerMsgKey]struct{}
 }
 
 // NewAFKPlugin constructs the compile-time AFK plugin and its passive controller.
@@ -52,12 +70,13 @@ func NewAFKPlugin(reg *plugins.Registry, store AFKStore, logger *zap.Logger) (pl
 	}
 
 	ctrl := &AFKController{
-		reg:      reg,
-		store:    store,
-		cooldown: DefaultAFKCooldownTTL,
-		nowFn:    time.Now,
-		logger:   logger,
-		lastSent: make(map[runtime.PeerKey]time.Time),
+		reg:           reg,
+		store:         store,
+		cooldown:      DefaultAFKCooldownTTL,
+		nowFn:         time.Now,
+		logger:        logger,
+		lastSent:      make(map[runtime.PeerKey]afkCooldownEntry),
+		ownerMsgIndex: make(map[ownerMsgKey]struct{}),
 	}
 
 	def := plugins.PluginDef{
@@ -186,12 +205,14 @@ func (a *AFKController) OnIncomingMessage(
 	}
 
 	now := a.nowFn()
-	if !a.tryAcquireCooldown(peer, now) {
+	gen, ok := a.tryBeginCooldown(peer, now)
+	if !ok {
 		return nil
 	}
 
 	resp, err := getResponder()
 	if err != nil || resp == nil {
+		a.releaseCooldown(peer, gen)
 		return err
 	}
 
@@ -203,8 +224,45 @@ func (a *AFKController) OnIncomingMessage(
 	if st.Reason != "" {
 		msg = fmt.Sprintf("I am currently AFK (since %s ago).\nReason: %s", elapsed.Round(time.Second), st.Reason)
 	}
-	_, err = resp.Reply(ctx, truncateHelpOutput(msg))
-	return err
+	if _, err = resp.Reply(ctx, truncateHelpOutput(msg)); err != nil {
+		a.releaseCooldown(peer, gen)
+		return err
+	}
+	a.commitCooldown(peer, gen, a.nowFn())
+	return nil
+}
+
+// RecordOwnerMessage records an owner-authored message ID in a bounded ring
+// so subsequent group/channel replies to that message can trigger AFK.
+func (a *AFKController) RecordOwnerMessage(peer runtime.PeerKey, msgID int) {
+	if a == nil || msgID <= 0 {
+		return
+	}
+	k := ownerMsgKey{peer: peer, msgID: msgID}
+	a.ownerMu.Lock()
+	defer a.ownerMu.Unlock()
+	if _, exists := a.ownerMsgIndex[k]; exists {
+		return
+	}
+	if len(a.ownerMsgRing) >= MaxOwnerMsgCacheEntries {
+		evict := a.ownerMsgRing[0]
+		delete(a.ownerMsgIndex, evict)
+		copy(a.ownerMsgRing, a.ownerMsgRing[1:])
+		a.ownerMsgRing = a.ownerMsgRing[:len(a.ownerMsgRing)-1]
+	}
+	a.ownerMsgRing = append(a.ownerMsgRing, k)
+	a.ownerMsgIndex[k] = struct{}{}
+}
+
+// IsOwnerMessage reports whether (peer, msgID) was recently recorded as an owner message.
+func (a *AFKController) IsOwnerMessage(peer runtime.PeerKey, msgID int) bool {
+	if a == nil || msgID <= 0 {
+		return false
+	}
+	a.ownerMu.Lock()
+	_, ok := a.ownerMsgIndex[ownerMsgKey{peer: peer, msgID: msgID}]
+	a.ownerMu.Unlock()
+	return ok
 }
 
 func (a *AFKController) resetCooldowns() {
@@ -213,18 +271,20 @@ func (a *AFKController) resetCooldowns() {
 	a.mu.Unlock()
 }
 
-func (a *AFKController) tryAcquireCooldown(peer runtime.PeerKey, now time.Time) bool {
+func (a *AFKController) tryBeginCooldown(peer runtime.PeerKey, now time.Time) (uint64, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if prev, ok := a.lastSent[peer]; ok && now.Sub(prev) < a.cooldown {
-		return false
+	if prev, ok := a.lastSent[peer]; ok {
+		if prev.inFlight || now.Sub(prev.sentAt) < a.cooldown {
+			return 0, false
+		}
 	}
 
-	// Evict expired entries first if at capacity, then oldest entry.
+	// Evict expired non-inflight entries first if at capacity, then oldest non-inflight entry.
 	if len(a.lastSent) >= MaxAFKCooldownEntries {
-		for k, ts := range a.lastSent {
-			if now.Sub(ts) >= a.cooldown {
+		for k, ent := range a.lastSent {
+			if !ent.inFlight && now.Sub(ent.sentAt) >= a.cooldown {
 				delete(a.lastSent, k)
 			}
 		}
@@ -233,10 +293,13 @@ func (a *AFKController) tryAcquireCooldown(peer runtime.PeerKey, now time.Time) 
 		var oldestKey runtime.PeerKey
 		var oldestTime time.Time
 		first := true
-		for k, ts := range a.lastSent {
-			if first || ts.Before(oldestTime) {
+		for k, ent := range a.lastSent {
+			if ent.inFlight {
+				continue
+			}
+			if first || ent.sentAt.Before(oldestTime) {
 				oldestKey = k
-				oldestTime = ts
+				oldestTime = ent.sentAt
 				first = false
 			}
 		}
@@ -245,6 +308,24 @@ func (a *AFKController) tryAcquireCooldown(peer runtime.PeerKey, now time.Time) 
 		}
 	}
 
-	a.lastSent[peer] = now
-	return true
+	a.nextGen++
+	gen := a.nextGen
+	a.lastSent[peer] = afkCooldownEntry{inFlight: true, gen: gen}
+	return gen, true
+}
+
+func (a *AFKController) commitCooldown(peer runtime.PeerKey, gen uint64, sentAt time.Time) {
+	a.mu.Lock()
+	if cur, ok := a.lastSent[peer]; ok && cur.gen == gen {
+		a.lastSent[peer] = afkCooldownEntry{sentAt: sentAt, inFlight: false, gen: gen}
+	}
+	a.mu.Unlock()
+}
+
+func (a *AFKController) releaseCooldown(peer runtime.PeerKey, gen uint64) {
+	a.mu.Lock()
+	if cur, ok := a.lastSent[peer]; ok && cur.gen == gen {
+		delete(a.lastSent, peer)
+	}
+	a.mu.Unlock()
 }

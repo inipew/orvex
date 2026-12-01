@@ -103,19 +103,23 @@ func TestAppStorePMPermitLifecycleExpiryPruningAndCap(t *testing.T) {
 		t.Fatalf("GetPMConfig = (%+v, %v, %v)", cfg, found, err)
 	}
 
-	// 2. Warning progression -> local blocked at maxWarns=2.
+	// 2. Warning progression -> maxWarns=2 sends 2 warnings, 3rd triggers local blocked.
 	p1, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1000, time.Hour)
 	if err != nil || p1.Status != PMStatusPending || p1.WarnCount != 1 {
 		t.Fatalf("warn 1 = (%+v, %v)", p1, err)
 	}
 	p2, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1010, time.Hour)
-	if err != nil || p2.Status != PMStatusBlocked || p2.WarnCount != 2 || p2.ExpiresAt != 0 {
+	if err != nil || p2.Status != PMStatusPending || p2.WarnCount != 2 {
 		t.Fatalf("warn 2 = (%+v, %v)", p2, err)
 	}
-	// Blocked peer remains suppressed.
 	p3, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1020, time.Hour)
-	if err != nil || p3.Status != PMStatusBlocked || p3.WarnCount != 2 {
-		t.Fatalf("warn 3 on blocked = (%+v, %v)", p3, err)
+	if err != nil || p3.Status != PMStatusBlocked || p3.WarnCount != 2 || p3.ExpiresAt != 0 {
+		t.Fatalf("warn 3 = (%+v, %v)", p3, err)
+	}
+	// Blocked peer remains suppressed.
+	p4, err := store.RecordPMWarning(ctx, ownerID, 2001, 2, 1030, time.Hour)
+	if err != nil || p4.Status != PMStatusBlocked || p4.WarnCount != 2 {
+		t.Fatalf("warn 4 on blocked = (%+v, %v)", p4, err)
 	}
 
 	// 3. Approved peer bypasses warnings until expiry; expired approval is treated as unapproved.

@@ -212,9 +212,10 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 	// Expect:
 	// 1) Stranger msg 1 -> PM Permit Warning 1/3 (NOT AFK reply, NOT command execution)
 	// 2) Stranger msg 2 -> PM Permit Warning 2/3
-	// 3) Stranger msg 3 -> local blocked (silently suppressed: NO RPC)
-	// 4) Sudo msg -> bypasses PM Permit, receives AFK reply
-	for i := 0; i < 3; i++ {
+	// 3) Stranger msg 3 -> PM Permit Warning 3/3
+	// 4) Stranger msg 4 -> local blocked (silently suppressed: NO RPC)
+	// 5) Sudo msg -> bypasses PM Permit, receives AFK reply
+	for i := 0; i < 4; i++ {
 		mock.ExpectFunc(func(b bin.Encoder) {
 			req, ok := b.(*tg.MessagesSendMessageRequest)
 			if !ok {
@@ -272,25 +273,23 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 
 	sendMsg(strangerID, "hi 1", false)
 	sendMsg(strangerID, "hi 2", false)
-	sendMsg(strangerID, "hi 3", false) // Warning 3/3 -> transitions to local blocked; msg 4 is silent.
-	// Wait: Warning 3/3 transitions to blocked; let's check what happens on msg 3 vs msg 4!
-	// Let's also send sudo message (or check replies).
-	if len(sentReplies) != 2 {
-		t.Fatalf("expected 2 PM warning replies before silent block on 3rd, got %d (%v)", len(sentReplies), sentReplies)
+	sendMsg(strangerID, "hi 3", false)
+	if len(sentReplies) != 3 {
+		t.Fatalf("expected 3 PM warning replies before block, got %d (%v)", len(sentReplies), sentReplies)
 	}
-	if !strings.Contains(sentReplies[0], "Warning 1/3") || !strings.Contains(sentReplies[1], "Warning 2/3") {
+	if !strings.Contains(sentReplies[0], "Warning 1/3") || !strings.Contains(sentReplies[1], "Warning 2/3") || !strings.Contains(sentReplies[2], "Warning 3/3") {
 		t.Fatalf("unexpected PM Permit warnings: %v", sentReplies)
 	}
 
-	// Stranger is now locally blocked -> 4th message must remain silently suppressed.
+	// 4th message transitions to local blocked and is silently suppressed.
 	sendMsg(strangerID, "hi 4", false)
-	if len(sentReplies) != 2 {
+	if len(sentReplies) != 3 {
 		t.Fatalf("blocked peer must be silently suppressed, got %v", sentReplies)
 	}
 
 	// Sudo user bypasses PM Permit and receives AFK reply.
 	sendMsg(sudoID, "hey sudo", false)
-	if len(sentReplies) != 3 || !strings.Contains(sentReplies[2], "away") {
+	if len(sentReplies) != 4 || !strings.Contains(sentReplies[3], "away") {
 		t.Fatalf("expected AFK reply for sudo user, got %v", sentReplies)
 	}
 
@@ -398,5 +397,123 @@ func TestNotesPluginSubcommandAuthAliasesAndConcurrency(t *testing.T) {
 		if gErr != nil {
 			t.Fatalf("concurrent notes ExecuteCommand: %v", gErr)
 		}
+	}
+}
+
+type failingReplyResponder struct {
+	fakeResponder
+	failNext bool
+}
+
+func (f *failingReplyResponder) Reply(ctx context.Context, text string, opts ...runtime.ReplyOption) (int, error) {
+	if f.failNext {
+		return 0, errors.New("rpc failed")
+	}
+	return f.fakeResponder.Reply(ctx, text, opts...)
+}
+
+func TestAFKReplyToOwnerAndCooldownFailureRetry(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const strangerID int64 = 505
+	groupPeer := runtime.PeerKey{Kind: runtime.PeerChat, ID: 777}
+
+	// 1. F2: Failed responder delivery must NOT consume cooldown, and stale release
+	// must not erase a newer generation's cooldown.
+	if _, err := env.store.SetAFK(ctx, ownerID, "busy", 1000); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+	failResp := &failingReplyResponder{failNext: true}
+	pmPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: strangerID}
+	if err := env.afk.OnIncomingMessage(ctx, ownerID, pmPeer, func() (runtime.Responder, error) { return failResp, nil }); err == nil {
+		t.Fatal("expected error from failing responder")
+	}
+	failResp.failNext = false
+	if err := env.afk.OnIncomingMessage(ctx, ownerID, pmPeer, func() (runtime.Responder, error) { return failResp, nil }); err != nil {
+		t.Fatalf("retry after failed delivery: %v", err)
+	}
+	if len(failResp.replies) != 1 {
+		t.Fatalf("expected retry to deliver AFK reply after failure, got %d", len(failResp.replies))
+	}
+	// Stale releaseCooldown with old generation must not delete committed cooldown.
+	env.afk.releaseCooldown(pmPeer, 1)
+	if err := env.afk.OnIncomingMessage(ctx, ownerID, pmPeer, func() (runtime.Responder, error) { return failResp, nil }); err != nil {
+		t.Fatalf("post-commit cooldown check: %v", err)
+	}
+	if len(failResp.replies) != 1 {
+		t.Fatalf("stale releaseCooldown must not erase active cooldown, got %d replies", len(failResp.replies))
+	}
+
+	// 2. F1: Group reply-to-owner triggers AFK via NewClassAHandler, while reply
+	// to non-owner message does NOT trigger AFK.
+	mock := tgmock.NewRequire(t)
+	var groupReplies []string
+	// Expect 1 reply for the reply-to-owner message (msg 50 -> reply to owner msg 10).
+	mock.ExpectFunc(func(b bin.Encoder) {
+		req, ok := b.(*tg.MessagesSendMessageRequest)
+		if !ok {
+			t.Fatalf("expected MessagesSendMessageRequest, got %T", b)
+		}
+		groupReplies = append(groupReplies, req.Message)
+	}).ThenResult(&tg.UpdateShortSentMessage{ID: 901, Pts: 1, PtsCount: 1, Date: 100})
+	api := tg.NewClient(mock)
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      api,
+		AFK:      env.afk,
+		PMPermit: env.pmpermit,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	// Owner sends message ID=10 in group 777 (while AFK is enabled via .afk or pre-existing).
+	// Use .afk outgoing so AFK stays enabled AND msg ID=10 is recorded as an owner message.
+	mockEdit := tgmock.NewRequire(t)
+	_ = mockEdit
+	env.afk.RecordOwnerMessage(groupPeer, 10)
+
+	// Stranger replies to stranger msg ID=20 -> MUST NOT trigger AFK.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  groupPeer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{
+				ID:      49,
+				PeerID:  &tg.PeerChat{ChatID: 777},
+				FromID:  &tg.PeerUser{UserID: strangerID},
+				ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 20},
+				Message: "replying to someone else",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("reply-to-stranger: %v", err)
+	}
+	if len(groupReplies) != 0 {
+		t.Fatalf("reply to stranger must not trigger AFK, got %v", groupReplies)
+	}
+
+	// Stranger replies to owner msg ID=10 -> MUST trigger AFK!
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  groupPeer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{
+				ID:      50,
+				PeerID:  &tg.PeerChat{ChatID: 777},
+				FromID:  &tg.PeerUser{UserID: strangerID},
+				ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 10},
+				Message: "replying to owner",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("reply-to-owner: %v", err)
+	}
+	if len(groupReplies) != 1 || !strings.Contains(groupReplies[0], "busy") {
+		t.Fatalf("expected AFK reply for reply-to-owner, got %v", groupReplies)
 	}
 }
