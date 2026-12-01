@@ -19,8 +19,8 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 | Workstream | Title | Status | Primary Document(s) |
 |---|---|---|---|
 | **R0** | Research Baseline and Repository Inventory | **Approved** | [00-research-baseline.md](00-research-baseline.md) |
-| **R1** | Telegram MTProto Fundamentals | **Complete (Pending Review)** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
-| **R2** | Python Client API Research | Not Started | `02-python-client-api-comparison.md` *(planned)* |
+| **R1** | Telegram MTProto Fundamentals | **Approved** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
+| **R2** | Python Client API Research | **Complete (Pending Review)** | [02-python-client-api-comparison.md](02-python-client-api-comparison.md) |
 | **R3** | Userbot Feature and UX Research | Not Started | `03-ultroid-feature-ux-study.md`, `04-userge-feature-architecture-study.md` *(planned)* |
 | **R4** | Go MTProto Foundation Research | Not Started | `05-gotd-technical-assessment.md` *(planned)* |
 | **R5** | Cross-Reference Architecture Analysis | Not Started | `06-cross-reference-analysis.md` *(planned)* |
@@ -44,8 +44,8 @@ No production code, runtime, plugin system, command handler, or prototype is aut
 | ID | Deliverable | Workstream | Status | Document |
 |---|---|---|---|---|
 | D01 | Research Baseline | R0 | **Approved** | [00-research-baseline.md](00-research-baseline.md) |
-| D02 | MTProto Fundamentals | R1 | **Complete (Pending Review)** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
-| D03 | Pyrogram/Kurigram Comparison | R2 | Not Started | — |
+| D02 | MTProto Fundamentals | R1 | **Approved** | [01-mtproto-fundamentals.md](01-mtproto-fundamentals.md) |
+| D03 | Pyrogram/Kurigram Comparison | R2 | **Complete (Pending Review)** | [02-python-client-api-comparison.md](02-python-client-api-comparison.md) |
 | D04 | Ultroid Feature Study | R3 | Not Started | — |
 | D05 | Userge Feature Study | R3 | Not Started | — |
 | D06 | gotd Technical Assessment | R4 | Not Started | — |
