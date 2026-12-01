@@ -1,0 +1,18 @@
+// Package migrations defines the authoritative, ordered SQLite schema
+// migrations for ORVEX.
+package migrations
+
+import (
+	"github.com/inipew/orvex/internal/store/peerstore"
+	"github.com/inipew/orvex/internal/store/sqlite"
+	"github.com/inipew/orvex/internal/store/updatestore"
+)
+
+// Phase1 returns the fixed, strictly ordered SQLite migrations required by
+// Phase 1 storage adapters.
+func Phase1() []sqlite.Migration {
+	return []sqlite.Migration{
+		peerstore.Migration(1),
+		updatestore.Migration(2),
+	}
+}

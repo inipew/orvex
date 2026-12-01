@@ -41,14 +41,11 @@ type SQLiteStorage struct {
 	pools *sqlite.Pools
 }
 
-// NewSQLiteStorage constructs a persistent peers.Storage backed by pools and
-// ensures its tables exist.
-func NewSQLiteStorage(ctx context.Context, pools *sqlite.Pools) (*SQLiteStorage, error) {
+// NewSQLiteStorage constructs a persistent peers.Storage backed by pools.
+// Callers must run sqlite.Migrate with peerstore.Migration before using it.
+func NewSQLiteStorage(pools *sqlite.Pools) (*SQLiteStorage, error) {
 	if pools == nil || pools.Writer == nil || pools.Reader == nil {
 		return nil, errors.New("peerstore: pools must not be nil")
-	}
-	if _, err := pools.Writer.ExecContext(ctx, peerSchemaSQL); err != nil {
-		return nil, fmt.Errorf("peerstore: init schema: %w", err)
 	}
 	return &SQLiteStorage{pools: pools}, nil
 }

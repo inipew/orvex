@@ -14,6 +14,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgmock"
 
+	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/peerstore"
 	"github.com/inipew/orvex/internal/store/sessionstore"
 	"github.com/inipew/orvex/internal/store/sqlite"
@@ -31,6 +32,10 @@ func newTestRunnerDeps(t *testing.T) (*sessionstore.FileStore, *peerstore.SQLite
 	}
 	t.Cleanup(func() { _ = pools.Close() })
 
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase1()); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 1)
@@ -43,13 +48,13 @@ func newTestRunnerDeps(t *testing.T) (*sessionstore.FileStore, *peerstore.SQLite
 		t.Fatalf("NewFileStore: %v", err)
 	}
 
-	ps, err := peerstore.NewSQLiteStorage(ctx, pools)
+	ps, err := peerstore.NewSQLiteStorage(pools)
 	if err != nil {
 		t.Fatalf("peerstore.NewSQLiteStorage: %v", err)
 	}
 	pc := peerstore.NewBoundedCache(64, time.Minute)
 
-	us, err := updatestore.NewSQLiteStorage(ctx, pools)
+	us, err := updatestore.NewSQLiteStorage(pools)
 	if err != nil {
 		t.Fatalf("updatestore.NewSQLiteStorage: %v", err)
 	}

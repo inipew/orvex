@@ -14,18 +14,28 @@ import (
 	"github.com/inipew/orvex/internal/store/sqlite"
 )
 
-func TestSQLiteStorageStateLifecycleAndErrors(t *testing.T) {
-	ctx := context.Background()
-	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "updates.db"))
+func openMigratedUpdateStore(t *testing.T, ctx context.Context, name string) (*sqlite.Pools, *SQLiteStorage) {
+	t.Helper()
+	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), name))
 	if err != nil {
 		t.Fatalf("OpenPools: %v", err)
 	}
-	defer pools.Close()
-
-	st, err := NewSQLiteStorage(ctx, pools)
+	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{Migration(1)}); err != nil {
+		_ = pools.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	st, err := NewSQLiteStorage(pools)
 	if err != nil {
+		_ = pools.Close()
 		t.Fatalf("NewSQLiteStorage: %v", err)
 	}
+	return pools, st
+}
+
+func TestSQLiteStorageStateLifecycleAndErrors(t *testing.T) {
+	ctx := context.Background()
+	pools, st := openMigratedUpdateStore(t, ctx, "updates.db")
+	defer pools.Close()
 
 	const uid int64 = 101
 
@@ -89,15 +99,7 @@ func TestSQLiteStorageStateLifecycleAndErrors(t *testing.T) {
 
 func TestSQLiteStorageConcurrencyAndClosedDBFailure(t *testing.T) {
 	ctx := context.Background()
-	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "updates_conc.db"))
-	if err != nil {
-		t.Fatalf("OpenPools: %v", err)
-	}
-
-	st, err := NewSQLiteStorage(ctx, pools)
-	if err != nil {
-		t.Fatalf("NewSQLiteStorage: %v", err)
-	}
+	pools, st := openMigratedUpdateStore(t, ctx, "updates_conc.db")
 	_ = st.SetState(ctx, 1, updates.State{Pts: 1, Date: 1, Seq: 1})
 
 	var wg sync.WaitGroup
@@ -124,16 +126,8 @@ func TestManagerNegativeSequencePayloadPreserved(t *testing.T) {
 	// getDifference results) is still delivered to the handler and does not
 	// overwrite valid stored positive state when ignored for ordering.
 	ctx := context.Background()
-	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "neg_seq.db"))
-	if err != nil {
-		t.Fatalf("OpenPools: %v", err)
-	}
+	pools, st := openMigratedUpdateStore(t, ctx, "neg_seq.db")
 	defer pools.Close()
-
-	st, err := NewSQLiteStorage(ctx, pools)
-	if err != nil {
-		t.Fatalf("NewSQLiteStorage: %v", err)
-	}
 	if err := st.SetState(ctx, 1, updates.State{Pts: 50, Qts: 10, Date: 100, Seq: 5}); err != nil {
 		t.Fatalf("SetState: %v", err)
 	}

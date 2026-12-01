@@ -21,7 +21,11 @@ func TestSQLiteStoragePersistenceAndConcurrency(t *testing.T) {
 	}
 	defer pools.Close()
 
-	st, err := NewSQLiteStorage(ctx, pools)
+	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{Migration(1)}); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	st, err := NewSQLiteStorage(pools)
 	if err != nil {
 		t.Fatalf("NewSQLiteStorage: %v", err)
 	}
@@ -84,7 +88,11 @@ func TestBoundedCacheEvictionTTLAndStorageIsolation(t *testing.T) {
 	}
 	defer pools.Close()
 
-	st, err := NewSQLiteStorage(ctx, pools)
+	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{Migration(1)}); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	st, err := NewSQLiteStorage(pools)
 	if err != nil {
 		t.Fatalf("NewSQLiteStorage: %v", err)
 	}
