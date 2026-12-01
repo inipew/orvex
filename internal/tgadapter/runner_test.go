@@ -1758,3 +1758,82 @@ func TestRunnerDispatcherReadinessStaleRevisionRejected(t *testing.T) {
 	_ = r.StopUpdates(ctx)
 	<-startErrCh
 }
+
+func TestRunnerOnAuthenticatedHookOrderingAndFailure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("invoked after Self and before StartUpdates", func(t *testing.T) {
+		mock := tgmock.NewRequire(t)
+		mock.ExpectCall(&tg.UpdatesGetStateRequest{}).ThenResult(&tg.UpdatesState{Pts: 1, Date: 1000})
+		api := tg.NewClient(mock)
+
+		var events []string
+		r, _ := newTestRunnerForLifecycle(t, nil)
+		r.cfg.OnAuthenticated = func(_ context.Context, userID int64, isBot bool) error {
+			if userID != 42 || isBot {
+				t.Fatalf("OnAuthenticated got (%d, %v), want (42, false)", userID, isBot)
+			}
+			events = append(events, "on_authenticated")
+			return nil
+		}
+		r.runMgr = func(_ context.Context, _ *updates.Manager, _ updates.API, userID int64, _ updates.AuthOptions) error {
+			if userID != 42 {
+				t.Fatalf("runMgr userID = %d, want 42", userID)
+			}
+			events = append(events, "start_updates")
+			return nil
+		}
+
+		err := r.runAuthenticatedSession(
+			ctx,
+			func(context.Context) error {
+				events = append(events, "auth")
+				return nil
+			},
+			func(context.Context) (*tg.User, error) {
+				events = append(events, "self")
+				return &tg.User{ID: 42, Bot: false}, nil
+			},
+			api,
+		)
+		if err != nil {
+			t.Fatalf("runAuthenticatedSession = %v, want nil", err)
+		}
+		want := []string{"auth", "self", "on_authenticated", "start_updates"}
+		if len(events) != len(want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+		for i := range want {
+			if events[i] != want[i] {
+				t.Fatalf("events[%d] = %q, want %q (all=%v)", i, events[i], want[i], events)
+			}
+		}
+	})
+
+	t.Run("hook error aborts before StartUpdates", func(t *testing.T) {
+		api := tg.NewClient(tgmock.NewRequire(t))
+		hookErr := errors.New("hook failed")
+		r, _ := newTestRunnerForLifecycle(t, nil)
+		r.cfg.OnAuthenticated = func(context.Context, int64, bool) error {
+			return hookErr
+		}
+		mgrCalled := false
+		r.runMgr = func(context.Context, *updates.Manager, updates.API, int64, updates.AuthOptions) error {
+			mgrCalled = true
+			return nil
+		}
+
+		err := r.runAuthenticatedSession(
+			ctx,
+			func(context.Context) error { return nil },
+			func(context.Context) (*tg.User, error) { return &tg.User{ID: 42}, nil },
+			api,
+		)
+		if !errors.Is(err, hookErr) {
+			t.Fatalf("err = %v, want %v", err, hookErr)
+		}
+		if mgrCalled {
+			t.Fatal("updates.Manager must not start when OnAuthenticated returns an error")
+		}
+	})
+}

@@ -156,7 +156,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := runPhase3Foundation(ctx); err != nil {
+	if err := runProduction(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "orvex: %s\n", observability.SanitizeText(err.Error()))
 		os.Exit(1)
 	}

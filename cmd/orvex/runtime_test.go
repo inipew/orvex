@@ -1,0 +1,479 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/peers"
+	"github.com/gotd/td/tg"
+
+	"github.com/inipew/orvex/internal/config"
+	"github.com/inipew/orvex/internal/runtime"
+	"github.com/inipew/orvex/internal/store/migrations"
+	"github.com/inipew/orvex/internal/store/sessionstore"
+	"github.com/inipew/orvex/internal/store/sqlite"
+	"github.com/inipew/orvex/internal/tgadapter"
+)
+
+type fakeResponderAPI struct {
+	mu      sync.Mutex
+	replies []string
+	sentCh  chan struct{}
+}
+
+func (f *fakeResponderAPI) MessagesSendMessage(_ context.Context, req *tg.MessagesSendMessageRequest) (tg.UpdatesClass, error) {
+	f.mu.Lock()
+	f.replies = append(f.replies, req.Message)
+	f.mu.Unlock()
+	if f.sentCh != nil {
+		select {
+		case f.sentCh <- struct{}{}:
+		default:
+		}
+	}
+	return &tg.Updates{}, nil
+}
+
+func (f *fakeResponderAPI) MessagesEditMessage(_ context.Context, req *tg.MessagesEditMessageRequest) (tg.UpdatesClass, error) {
+	f.mu.Lock()
+	f.replies = append(f.replies, req.Message)
+	f.mu.Unlock()
+	if f.sentCh != nil {
+		select {
+		case f.sentCh <- struct{}{}:
+		default:
+		}
+	}
+	return &tg.Updates{}, nil
+}
+
+func (f *fakeResponderAPI) MessagesSendReaction(_ context.Context, _ *tg.MessagesSendReactionRequest) (tg.UpdatesClass, error) {
+	return &tg.Updates{}, nil
+}
+
+func (f *fakeResponderAPI) MessagesDeleteMessages(_ context.Context, _ *tg.MessagesDeleteMessagesRequest) (*tg.MessagesAffectedMessages, error) {
+	return &tg.MessagesAffectedMessages{}, nil
+}
+
+func (f *fakeResponderAPI) ChannelsDeleteMessages(_ context.Context, _ *tg.ChannelsDeleteMessagesRequest) (*tg.MessagesAffectedMessages, error) {
+	return &tg.MessagesAffectedMessages{}, nil
+}
+
+type fakeManagedRunner struct {
+	cfg        tgadapter.RunnerConfig
+	runFn      func(ctx context.Context, cfg tgadapter.RunnerConfig) error
+	stopFn     func(ctx context.Context) error
+	mu         sync.Mutex
+	accepting  bool
+	readyRev   uint64
+	stopCalled bool
+}
+
+func (f *fakeManagedRunner) Run(ctx context.Context) error {
+	return f.runFn(ctx, f.cfg)
+}
+
+func (f *fakeManagedRunner) StopUpdates(ctx context.Context) error {
+	f.mu.Lock()
+	f.stopCalled = true
+	f.accepting = false
+	f.mu.Unlock()
+	if f.stopFn != nil {
+		return f.stopFn(ctx)
+	}
+	return nil
+}
+
+func (f *fakeManagedRunner) SetDispatcherAcceptingRev(rev uint64, accepting bool) {
+	f.mu.Lock()
+	if rev > f.readyRev {
+		f.readyRev = rev
+		f.accepting = accepting
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeManagedRunner) Client() *telegram.Client     { return nil }
+func (f *fakeManagedRunner) PeersManager() *peers.Manager { return nil }
+
+func makeTestDeps(t *testing.T, shutdownTimeout time.Duration) (productionDeps, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "orvex.db")
+	sessDir := filepath.Join(tmp, "session")
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	deps := defaultProductionDeps()
+	deps.loadConfig = func() (config.Config, error) {
+		return config.Config{
+			LogLevel:  "error",
+			LogFormat: "json",
+			DBPath:    dbPath,
+		}, nil
+	}
+	deps.loadTelegramConfig = func() (config.TelegramConfig, error) {
+		return config.TelegramConfig{
+			APIID:              123456,
+			APIHash:            "0123456789abcdef0123456789abcdef",
+			SessionDir:         sessDir,
+			SessionKeyFile:     filepath.Join(tmp, "session.key"),
+			CommandPrefixes:    []string{"."},
+			BootstrapTimeout:   time.Second,
+			ShutdownTimeout:    shutdownTimeout,
+			AuthNonInteractive: true,
+		}, nil
+	}
+	deps.newSessionStore = func(sessionPath string) (*sessionstore.FileStore, error) {
+		return sessionstore.NewFileStore(sessionstore.Options{
+			SessionPath: sessionPath,
+			PrimaryKey:  key,
+		})
+	}
+	return deps, dbPath
+}
+
+func TestRunProductionCompositionLivePipelineAndOrderedShutdown(t *testing.T) {
+	deps, _ := makeTestDeps(t, 2*time.Second)
+	api := &fakeResponderAPI{sentCh: make(chan struct{}, 4)}
+	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return api }
+
+	var events []string
+	var evMu sync.Mutex
+	record := func(e string) {
+		evMu.Lock()
+		events = append(events, e)
+		evMu.Unlock()
+	}
+
+	var realDisp *runtime.Dispatcher
+	deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
+		d, err := runtime.NewDispatcher(cfg)
+		if err != nil {
+			return nil, err
+		}
+		realDisp = d
+		return &recordingDispatcher{
+			inner:   d,
+			onClose: func() { record("dispatcher_close") },
+		}, nil
+	}
+
+	const selfID int64 = 100
+	readyCh := make(chan struct{})
+	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+		return &fakeManagedRunner{
+			cfg: cfg,
+			stopFn: func(context.Context) error {
+				record("runner_stop_updates")
+				return nil
+			},
+			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				if err := rCfg.OnAuthenticated(runCtx, selfID, false); err != nil {
+					return err
+				}
+				close(readyCh)
+				// Deliver a live Class A .ping command through UpdateHandler -> Dispatcher -> ClassAHandler -> TGResponder.
+				err := rCfg.UpdateHandler.Handle(runCtx, &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdateNewMessage{
+							Message: &tg.Message{
+								ID:      1,
+								Out:     true,
+								PeerID:  &tg.PeerUser{UserID: 200},
+								FromID:  &tg.PeerUser{UserID: selfID},
+								Message: ".ping",
+							},
+						},
+					},
+					Users: []tg.UserClass{
+						&tg.User{ID: 200, AccessHash: 999},
+					},
+				})
+				if err != nil {
+					return err
+				}
+				<-runCtx.Done()
+				record("runner_run_exit")
+				return runCtx.Err()
+			},
+		}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProductionWithDeps(ctx, deps)
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnAuthenticated")
+	}
+
+	select {
+	case <-api.sentCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for .ping reply")
+	}
+
+	api.mu.Lock()
+	gotReplies := slices.Clone(api.replies)
+	api.mu.Unlock()
+	if len(gotReplies) != 1 || !strings.Contains(strings.ToLower(gotReplies[0]), "pong") {
+		t.Fatalf("unexpected .ping replies: %v", gotReplies)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runProductionWithDeps = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for production shutdown")
+	}
+
+	if realDisp == nil || realDisp.IsAccepting() {
+		t.Fatal("expected Dispatcher to be closed after shutdown")
+	}
+
+	evMu.Lock()
+	gotEvents := slices.Clone(events)
+	evMu.Unlock()
+	wantEvents := []string{"runner_stop_updates", "runner_run_exit", "dispatcher_close"}
+	if !slices.Equal(gotEvents, wantEvents) {
+		t.Fatalf("shutdown event order = %v, want %v", gotEvents, wantEvents)
+	}
+}
+
+func TestRunProductionPostHookFailureClosesDispatcher(t *testing.T) {
+	deps, _ := makeTestDeps(t, 2*time.Second)
+	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+
+	var disp *runtime.Dispatcher
+	deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
+		d, err := runtime.NewDispatcher(cfg)
+		if err != nil {
+			return nil, err
+		}
+		disp = d
+		return d, nil
+	}
+
+	startUpdatesErr := errors.New("bootstrap failed after OnAuthenticated")
+	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+		return &fakeManagedRunner{
+			cfg: cfg,
+			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				if err := rCfg.OnAuthenticated(runCtx, 100, false); err != nil {
+					return err
+				}
+				return startUpdatesErr
+			},
+		}, nil
+	}
+
+	err := runProductionWithDeps(context.Background(), deps)
+	if !errors.Is(err, startUpdatesErr) {
+		t.Fatalf("err = %v, want %v", err, startUpdatesErr)
+	}
+	if disp == nil {
+		t.Fatal("expected Dispatcher to have been constructed in OnAuthenticated")
+	}
+	if disp.IsAccepting() {
+		t.Fatal("Dispatcher must be closed when StartUpdates fails after OnAuthenticated")
+	}
+}
+
+func TestRunProductionPartialStartupFailureCleansUp(t *testing.T) {
+	deps, _ := makeTestDeps(t, time.Second)
+	runnerInitErr := errors.New("runner init failed")
+	deps.newRunner = func(tgadapter.RunnerConfig) (managedRunner, error) {
+		return nil, runnerInitErr
+	}
+
+	err := runProductionWithDeps(context.Background(), deps)
+	if !errors.Is(err, runnerInitErr) {
+		t.Fatalf("err = %v, want %v", err, runnerInitErr)
+	}
+}
+
+type recordingDispatcher struct {
+	inner   managedDispatcher
+	closeFn func(ctx context.Context) error
+	onClose func()
+}
+
+func (r *recordingDispatcher) Start() error { return r.inner.Start() }
+func (r *recordingDispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
+	return r.inner.Handle(ctx, u)
+}
+func (r *recordingDispatcher) Close(ctx context.Context) error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	if r.closeFn != nil {
+		return r.closeFn(ctx)
+	}
+	return r.inner.Close(ctx)
+}
+
+type stubTracker struct {
+	closeFn func(ctx context.Context) error
+	tasks   []runtime.TaskInfo
+}
+
+func (s *stubTracker) Close(ctx context.Context) error { return s.closeFn(ctx) }
+func (s *stubTracker) Snapshot() []runtime.TaskInfo    { return s.tasks }
+
+func openTestSQLitePools(t *testing.T) *sqlite.Pools {
+	t.Helper()
+	ctx := context.Background()
+	pools, err := sqlite.OpenPools(ctx, filepath.Join(t.TempDir(), "shut.db"))
+	if err != nil {
+		t.Fatalf("OpenPools: %v", err)
+	}
+	t.Cleanup(func() { _ = pools.Close() })
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase3()); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return pools
+}
+
+func TestOrderedShutdownSequentialTimeoutsAndSQLiteSafety(t *testing.T) {
+	t.Run("StopUpdates timeout still runs Dispatcher and TaskTracker close", func(t *testing.T) {
+		pools := openTestSQLitePools(t)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		var dispClosed, trackerClosed atomic.Bool
+		runner := &fakeManagedRunner{
+			stopFn: func(context.Context) error {
+				return context.DeadlineExceeded
+			},
+		}
+		runDone := make(chan error, 1)
+		runDone <- context.Canceled
+
+		disp := &recordingDispatcher{
+			closeFn: func(context.Context) error {
+				dispClosed.Store(true)
+				return nil
+			},
+		}
+		tracker := &stubTracker{
+			closeFn: func(context.Context) error {
+				trackerClosed.Store(true)
+				return nil
+			},
+		}
+
+		err := orderedShutdown(shutCtx, runner, func() {}, runDone, disp, tracker, pools, nil, true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want DeadlineExceeded", err)
+		}
+		if !dispClosed.Load() || !trackerClosed.Load() {
+			t.Fatalf("expected best-effort close: dispClosed=%v trackerClosed=%v", dispClosed.Load(), trackerClosed.Load())
+		}
+	})
+
+	t.Run("Runner.Run join timeout skips pools.Close and still closes Dispatcher and TaskTracker", func(t *testing.T) {
+		pools := openTestSQLitePools(t)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		var dispClosed, trackerClosed atomic.Bool
+		runner := &fakeManagedRunner{}
+		neverExits := make(chan error) // intentionally never sends
+
+		disp := &recordingDispatcher{
+			closeFn: func(context.Context) error {
+				dispClosed.Store(true)
+				return nil
+			},
+		}
+		tracker := &stubTracker{
+			closeFn: func(context.Context) error {
+				trackerClosed.Store(true)
+				return nil
+			},
+		}
+
+		err := orderedShutdown(shutCtx, runner, func() {}, neverExits, disp, tracker, pools, nil, true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want DeadlineExceeded", err)
+		}
+		if !dispClosed.Load() || !trackerClosed.Load() {
+			t.Fatalf("expected best-effort close: dispClosed=%v trackerClosed=%v", dispClosed.Load(), trackerClosed.Load())
+		}
+		// Pools must NOT have been closed while Runner.Run failed to join.
+		if pingErr := pools.Writer.Ping(); pingErr != nil {
+			t.Fatalf("pools.Writer was closed prematurely: %v", pingErr)
+		}
+	})
+
+	t.Run("Dispatcher.Close timeout skips pools.Close and still closes TaskTracker", func(t *testing.T) {
+		pools := openTestSQLitePools(t)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		var trackerClosed atomic.Bool
+		disp := &recordingDispatcher{
+			closeFn: func(context.Context) error {
+				return runtime.ErrShutdownTimeout
+			},
+		}
+		tracker := &stubTracker{
+			closeFn: func(context.Context) error {
+				trackerClosed.Store(true)
+				return nil
+			},
+		}
+
+		err := orderedShutdown(shutCtx, nil, nil, nil, disp, tracker, pools, nil, true)
+		if !errors.Is(err, runtime.ErrShutdownTimeout) {
+			t.Fatalf("err = %v, want ErrShutdownTimeout", err)
+		}
+		if !trackerClosed.Load() {
+			t.Fatal("expected TaskTracker.Close to still be called")
+		}
+		if pingErr := pools.Writer.Ping(); pingErr != nil {
+			t.Fatalf("pools.Writer was closed prematurely: %v", pingErr)
+		}
+	})
+
+	t.Run("TaskTracker.Close timeout skips pools.Close", func(t *testing.T) {
+		pools := openTestSQLitePools(t)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		trackerErr := errors.New("tracker timeout")
+		tracker := &stubTracker{
+			closeFn: func(context.Context) error { return trackerErr },
+			tasks:   []runtime.TaskInfo{{ID: 1, Name: "bg-job"}},
+		}
+
+		err := orderedShutdown(shutCtx, nil, nil, nil, nil, tracker, pools, nil, true)
+		if !errors.Is(err, trackerErr) {
+			t.Fatalf("err = %v, want %v", err, trackerErr)
+		}
+		if pingErr := pools.Writer.Ping(); pingErr != nil {
+			t.Fatalf("pools.Writer was closed prematurely: %v", pingErr)
+		}
+	})
+}

@@ -71,6 +71,7 @@ type RunnerConfig struct {
 	UpdateHandler    telegram.UpdateHandler
 	FloodWait        *FloodWaitMW
 	Authenticator    auth.UserAuthenticator
+	OnAuthenticated  func(ctx context.Context, userID int64, isBot bool) error
 	ClientOptions    telegram.Options
 	MaxChannelDiffs  int
 }
@@ -295,28 +296,50 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	return r.client.Run(ctx, func(ctx context.Context) error {
-		if r.cfg.Authenticator != nil {
-			flow := auth.NewFlow(r.cfg.Authenticator, auth.SendCodeOptions{})
-			if err := r.client.Auth().IfNecessary(ctx, flow); err != nil {
-				return fmt.Errorf("tgadapter: auth flow: %w", err)
-			}
-		} else {
-			status, err := r.client.Auth().Status(ctx)
-			if err != nil {
-				return fmt.Errorf("tgadapter: auth status: %w", err)
-			}
-			if !status.Authorized {
-				return errors.New("tgadapter: session is not authorized and no Authenticator was provided")
-			}
-		}
-
-		self, err := r.client.Self(ctx)
-		if err != nil {
-			return fmt.Errorf("tgadapter: fetch self: %w", err)
-		}
-
-		return r.StartUpdates(ctx, r.client.API(), self.ID, self.Bot, nil)
+		return r.runAuthenticatedSession(
+			ctx,
+			func(c context.Context) error {
+				if r.cfg.Authenticator != nil {
+					flow := auth.NewFlow(r.cfg.Authenticator, auth.SendCodeOptions{})
+					if err := r.client.Auth().IfNecessary(c, flow); err != nil {
+						return fmt.Errorf("tgadapter: auth flow: %w", err)
+					}
+					return nil
+				}
+				status, err := r.client.Auth().Status(c)
+				if err != nil {
+					return fmt.Errorf("tgadapter: auth status: %w", err)
+				}
+				if !status.Authorized {
+					return errors.New("tgadapter: session is not authorized and no Authenticator was provided")
+				}
+				return nil
+			},
+			r.client.Self,
+			r.client.API(),
+		)
 	})
+}
+
+func (r *Runner) runAuthenticatedSession(
+	ctx context.Context,
+	ensureAuth func(context.Context) error,
+	fetchSelf func(context.Context) (*tg.User, error),
+	api updates.API,
+) error {
+	if err := ensureAuth(ctx); err != nil {
+		return err
+	}
+	self, err := fetchSelf(ctx)
+	if err != nil {
+		return fmt.Errorf("tgadapter: fetch self: %w", err)
+	}
+	if r.cfg.OnAuthenticated != nil {
+		if err := r.cfg.OnAuthenticated(ctx, self.ID, self.Bot); err != nil {
+			return fmt.Errorf("tgadapter: on authenticated: %w", err)
+		}
+	}
+	return r.StartUpdates(ctx, api, self.ID, self.Bot, nil)
 }
 
 func (r *Runner) prepareBootstrap(ctx context.Context, api updates.API, userID int64) (updatestore.BootstrapAssessment, error) {
