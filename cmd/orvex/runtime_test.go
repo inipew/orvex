@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+	"github.com/gotd/td/tgmock"
 
 	"github.com/inipew/orvex/internal/config"
 	"github.com/inipew/orvex/internal/runtime"
@@ -926,12 +929,24 @@ func TestRunProductionCheckpointPreservedAcrossRestart(t *testing.T) {
 	}
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
 	done1 := make(chan error, 1)
 	go func() { done1 <- runProductionWithDeps(ctx1, deps) }()
-	<-boot1Ready
+	select {
+	case <-boot1Ready:
+	case err := <-done1:
+		t.Fatalf("boot 1 exited early before ready: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for boot 1 ready")
+	}
 	cancel1()
-	if err := <-done1; err != nil {
-		t.Fatalf("boot 1 shutdown = %v, want nil", err)
+	select {
+	case err := <-done1:
+		if err != nil {
+			t.Fatalf("boot 1 shutdown = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for boot 1 shutdown")
 	}
 
 	// Boot 2: Restart on the exact same dbPath -> BootstrapExisting with persisted pts/qts/date/seq/channel_pts.
@@ -1018,7 +1033,7 @@ func TestRunProductionTerminalErrorsNoRetryLoop(t *testing.T) {
 		}
 	})
 
-	t.Run("incomplete bootstrap fails closed without retry", func(t *testing.T) {
+	t.Run("incomplete bootstrap fails closed via Runner.StartUpdates without retry", func(t *testing.T) {
 		deps, dbPath := makeTestDeps(t, time.Second)
 		// Seed incomplete bootstrap marker (init_completed = 0).
 		pools, err := sqlite.OpenPools(context.Background(), dbPath)
@@ -1034,13 +1049,23 @@ func TestRunProductionTerminalErrorsNoRetryLoop(t *testing.T) {
 		_ = pools.Close()
 
 		var attempts atomic.Int32
+		var realRunner *tgadapter.Runner
 		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+			r, err := tgadapter.NewRunner(cfg)
+			if err != nil {
+				return nil, err
+			}
+			realRunner = r
 			return &fakeManagedRunner{
 				cfg: cfg,
-				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				stopFn: func(ctx context.Context) error {
+					return r.StopUpdates(ctx)
+				},
+				runFn: func(runCtx context.Context, _ tgadapter.RunnerConfig) error {
 					attempts.Add(1)
-					_, err := rCfg.UpdateStorage.InspectBootstrapState(runCtx, 55)
-					return err
+					// tgmock.NewRequire(t) expects zero RPC calls: prepareBootstrap fails
+					// closed before UpdatesGetState or updates.Manager.Run can execute.
+					return r.StartUpdates(runCtx, tg.NewClient(tgmock.NewRequire(t)), 55, false, nil)
 				},
 			}, nil
 		}
@@ -1052,16 +1077,59 @@ func TestRunProductionTerminalErrorsNoRetryLoop(t *testing.T) {
 		if attempts.Load() != 1 {
 			t.Fatalf("Runner attempts = %d, want 1 (no retry loop)", attempts.Load())
 		}
+		if realRunner == nil || realRunner.State() != tgadapter.StateStopped || realRunner.IsReady() {
+			t.Fatalf("expected Runner stopped and not ready after incomplete bootstrap")
+		}
 	})
 
-	t.Run("non-interactive unauthorized and fatal apply errors exit without retry", func(t *testing.T) {
+	t.Run("non-interactive unauthorized session fails without retry", func(t *testing.T) {
 		deps, _ := makeTestDeps(t, time.Second)
-		fatalErr := errors.New("updates manager apply failed")
 		var attempts atomic.Int32
+		hookCalled := false
 		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
 			if cfg.Authenticator != nil {
 				t.Fatal("expected nil Authenticator when AuthNonInteractive=true")
 			}
+			mock := tgmock.NewRequire(t)
+			mock.ExpectCall(&tg.UsersGetUsersRequest{
+				ID: []tg.InputUserClass{&tg.InputUserSelf{}},
+			}).ThenRPCErr(tgerr.New(401, "AUTH_KEY_UNREGISTERED"))
+			authClient := auth.NewClient(tg.NewClient(mock), rand.Reader, cfg.AppID, cfg.AppHash)
+
+			return &fakeManagedRunner{
+				cfg: cfg,
+				runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+					attempts.Add(1)
+					status, err := authClient.Status(runCtx)
+					if err != nil {
+						return err
+					}
+					if status.Authorized {
+						hookCalled = true
+						return errors.New("expected unauthorized status")
+					}
+					return errors.New("tgadapter: session is not authorized and no Authenticator was provided")
+				},
+			}, nil
+		}
+
+		err := runProductionWithDeps(context.Background(), deps)
+		if err == nil || !strings.Contains(err.Error(), "not authorized") {
+			t.Fatalf("err = %v, want unauthorized session error", err)
+		}
+		if hookCalled {
+			t.Fatal("OnAuthenticated must not be called for unauthorized session")
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("Runner attempts = %d, want 1 (no retry loop)", attempts.Load())
+		}
+	})
+
+	t.Run("fatal updates manager apply error exits without retry", func(t *testing.T) {
+		deps, _ := makeTestDeps(t, time.Second)
+		fatalErr := errors.New("updates manager apply failed")
+		var attempts atomic.Int32
+		deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
 			return &fakeManagedRunner{
 				cfg: cfg,
 				runFn: func(context.Context, tgadapter.RunnerConfig) error {

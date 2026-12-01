@@ -1570,6 +1570,48 @@ func TestRunnerBootstrapGateFreshExistingAndFailClosed(t *testing.T) {
 			t.Fatal("expected replacement Manager.Run to be called after fresh bootstrap commit")
 		}
 	})
+
+	// 5. Incomplete bootstrap (init_completed=0) fails closed before Manager.Run on StartUpdates and RestartUpdates.
+	t.Run("incomplete_bootstrap_aborts_before_manager_run_on_start_and_restart", func(t *testing.T) {
+		pools, sess, ps, pc, us := newTestRunnerPhase2Deps(t)
+		if _, err := pools.Writer.Exec(`INSERT INTO update_bootstrap_state (user_id, init_completed, initialized_at) VALUES (?, 0, 1000)`, uid); err != nil {
+			t.Fatalf("seed incomplete bootstrap: %v", err)
+		}
+
+		api := tg.NewClient(tgmock.NewRequire(t))
+		r, err := NewRunner(RunnerConfig{
+			AppID:          12345,
+			AppHash:        "0123456789abcdef",
+			SessionStorage: sess,
+			PeerStorage:    ps,
+			PeerCache:      pc,
+			UpdateStorage:  us,
+			UpdateHandler:  nopHandler,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		r.runMgr = func(context.Context, *updates.Manager, updates.API, int64, updates.AuthOptions) error {
+			t.Fatal("updates.Manager.Run must NOT be called when bootstrap is incomplete")
+			return nil
+		}
+
+		err = r.StartUpdates(ctx, api, uid, false, nil)
+		if !errors.Is(err, updatestore.ErrIncompleteBootstrap) {
+			t.Fatalf("StartUpdates(incomplete) = %v, want ErrIncompleteBootstrap", err)
+		}
+		if got := r.State(); got != StateStopped {
+			t.Fatalf("State() after StartUpdates incomplete abort = %q, want %q", got, StateStopped)
+		}
+
+		err = r.RestartUpdates(ctx, api, uid, false, nil)
+		if !errors.Is(err, updatestore.ErrIncompleteBootstrap) {
+			t.Fatalf("RestartUpdates(incomplete) = %v, want ErrIncompleteBootstrap", err)
+		}
+		if got := r.State(); got != StateStopped {
+			t.Fatalf("State() after RestartUpdates incomplete abort = %q, want %q", got, StateStopped)
+		}
+	})
 }
 
 func TestRunnerDispatcherStartupGetDifferenceIntegration(t *testing.T) {
