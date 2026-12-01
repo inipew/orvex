@@ -7,9 +7,8 @@ import (
 	"testing"
 
 	"github.com/inipew/orvex/internal/runtime"
-	"github.com/inipew/orvex/internal/store/peerstore"
+	"github.com/inipew/orvex/internal/store/migrations"
 	"github.com/inipew/orvex/internal/store/sqlite"
-	"github.com/inipew/orvex/internal/store/updatestore"
 )
 
 func openMigratedAppStore(t *testing.T) (*SQLiteStore, *sqlite.Pools) {
@@ -21,19 +20,11 @@ func openMigratedAppStore(t *testing.T) (*SQLiteStore, *sqlite.Pools) {
 	}
 	t.Cleanup(func() { _ = pools.Close() })
 
-	// Verify upgrade from Phase 1 (peerstore + updatestore) to Phase 2 (bootstrap + appstore).
-	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{
-		peerstore.Migration(1),
-		updatestore.Migration(2),
-	}); err != nil {
+	// Verify upgrade from Phase 1 to Phase 2 via central migrations package.
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase1()); err != nil {
 		t.Fatalf("Migrate Phase1: %v", err)
 	}
-	if _, err := sqlite.Migrate(ctx, pools.Writer, []sqlite.Migration{
-		peerstore.Migration(1),
-		updatestore.Migration(2),
-		updatestore.BootstrapMigration(3),
-		Migration(4),
-	}); err != nil {
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase2()); err != nil {
 		t.Fatalf("Migrate Phase2: %v", err)
 	}
 
