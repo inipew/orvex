@@ -483,7 +483,16 @@ func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T
 	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
 
 	inNewDispatcher := make(chan struct{})
+	stopUpdatesEntered := make(chan struct{})
 	releaseNewDispatcher := make(chan struct{})
+
+	var events []string
+	var evMu sync.Mutex
+	record := func(e string) {
+		evMu.Lock()
+		events = append(events, e)
+		evMu.Unlock()
+	}
 
 	var realDisp *runtime.Dispatcher
 	var dispClosed atomic.Bool
@@ -497,13 +506,31 @@ func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T
 		realDisp = d
 		return &recordingDispatcher{
 			inner:   d,
-			onClose: func() { dispClosed.Store(true) },
+			onClose: func() { dispClosed.Store(true); record("dispatcher_close") },
+		}, nil
+	}
+
+	deps.newTracker = func(cfg runtime.TaskTrackerConfig) (managedTracker, error) {
+		tr, err := runtime.NewTaskTracker(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &stubTracker{
+			closeFn: func(ctx context.Context) error {
+				record("tracker_close")
+				return tr.Close(ctx)
+			},
 		}, nil
 	}
 
 	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
 		return &fakeManagedRunner{
 			cfg: cfg,
+			stopFn: func(context.Context) error {
+				record("runner_stop_updates")
+				close(stopUpdatesEntered)
+				return nil
+			},
 			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
 				return rCfg.OnAuthenticated(runCtx, 100, false)
 			},
@@ -524,10 +551,14 @@ func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T
 		t.Fatal("timed out waiting to enter newDispatcher inside OnAuthenticated")
 	}
 
-	// Trigger shutdown while OnAuthenticated is mid-flight, then release it.
+	// Trigger shutdown while OnAuthenticated is blocked inside newDispatcher, wait
+	// deterministically until orderedShutdown enters StopUpdates, then release.
 	cancel()
-	// Give orderedShutdown a moment to call StopUpdates and cancelRun before releasing newDispatcher.
-	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-stopUpdatesEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopUpdates")
+	}
 	close(releaseNewDispatcher)
 
 	select {
@@ -544,6 +575,105 @@ func TestRunProductionShutdownDuringOnAuthenticatedClosesDispatcher(t *testing.T
 	}
 	if !dispClosed.Load() || realDisp.IsAccepting() {
 		t.Fatalf("expected Dispatcher to be closed even when constructed concurrently with shutdown (closed=%v, accepting=%v)",
+			dispClosed.Load(), realDisp.IsAccepting())
+	}
+
+	evMu.Lock()
+	gotEvents := slices.Clone(events)
+	evMu.Unlock()
+	wantEvents := []string{"runner_stop_updates", "dispatcher_close", "tracker_close"}
+	if !slices.Equal(gotEvents, wantEvents) {
+		t.Fatalf("shutdown event order = %v, want %v", gotEvents, wantEvents)
+	}
+}
+
+func TestRunProductionJoinTimeoutWithLateOnAuthenticatedClosesDispatcher(t *testing.T) {
+	deps, _ := makeTestDeps(t, 40*time.Millisecond)
+	deps.onClassAHandler = func(int64) runtime.TGResponderAPI { return &fakeResponderAPI{} }
+
+	inNewDispatcher := make(chan struct{})
+	trackerClosedCh := make(chan struct{})
+	hookFinished := make(chan struct{})
+
+	var realDisp *runtime.Dispatcher
+	var dispClosed atomic.Bool
+	deps.newDispatcher = func(cfg runtime.DispatcherConfig) (managedDispatcher, error) {
+		close(inNewDispatcher)
+		// Wait until orderedShutdown has already timed out joining Runner.Run,
+		// called takeDispatcherForShutdown(), and closed TaskTracker.
+		<-trackerClosedCh
+		d, err := runtime.NewDispatcher(cfg)
+		if err != nil {
+			return nil, err
+		}
+		realDisp = d
+		return &recordingDispatcher{
+			inner:   d,
+			onClose: func() { dispClosed.Store(true) },
+		}, nil
+	}
+
+	deps.newTracker = func(cfg runtime.TaskTrackerConfig) (managedTracker, error) {
+		tr, err := runtime.NewTaskTracker(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &stubTracker{
+			closeFn: func(ctx context.Context) error {
+				defer close(trackerClosedCh)
+				return tr.Close(ctx)
+			},
+		}, nil
+	}
+
+	deps.newRunner = func(cfg tgadapter.RunnerConfig) (managedRunner, error) {
+		return &fakeManagedRunner{
+			cfg: cfg,
+			runFn: func(runCtx context.Context, rCfg tgadapter.RunnerConfig) error {
+				defer close(hookFinished)
+				return rCfg.OnAuthenticated(runCtx, 100, false)
+			},
+		}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProductionWithDeps(ctx, deps)
+	}()
+
+	select {
+	case <-inNewDispatcher:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter newDispatcher")
+	}
+
+	// Cancel to enter orderedShutdown; Runner.Run will time out joining because
+	// newDispatcher is waiting on trackerClosedCh.
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("runProductionWithDeps = %v, want DeadlineExceeded on join timeout", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for orderedShutdown join timeout")
+	}
+
+	select {
+	case <-hookFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for late OnAuthenticated to finish")
+	}
+
+	if realDisp == nil {
+		t.Fatal("expected late Dispatcher to be constructed")
+	}
+	if !dispClosed.Load() || realDisp.IsAccepting() {
+		t.Fatalf("late Dispatcher published after join timeout must still be closed (closed=%v, accepting=%v)",
 			dispClosed.Load(), realDisp.IsAccepting())
 	}
 }

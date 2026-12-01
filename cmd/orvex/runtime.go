@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/gotd/td/telegram"
@@ -56,6 +57,7 @@ type productionDeps struct {
 	newAuthenticator   func() (auth.UserAuthenticator, error)
 	newRunner          func(cfg tgadapter.RunnerConfig) (managedRunner, error)
 	newDispatcher      func(cfg runtime.DispatcherConfig) (managedDispatcher, error)
+	newTracker         func(cfg runtime.TaskTrackerConfig) (managedTracker, error)
 	onClassAHandler    func(userID int64) runtime.TGResponderAPI
 }
 
@@ -83,15 +85,18 @@ func defaultProductionDeps() productionDeps {
 }
 
 type liveComposition struct {
-	tgCfg         config.TelegramConfig
-	logger        *zap.Logger
-	registry      *plugins.Registry
-	p3            phase3Plugins
-	tracker       *runtime.TaskTracker
-	runner        managedRunner
-	dispatcher    atomic.Pointer[managedDispatcher]
-	newDispatcher func(cfg runtime.DispatcherConfig) (managedDispatcher, error)
-	apiOverride   func(userID int64) runtime.TGResponderAPI
+	tgCfg           config.TelegramConfig
+	logger          *zap.Logger
+	registry        *plugins.Registry
+	p3              phase3Plugins
+	tracker         *runtime.TaskTracker
+	runner          managedRunner
+	mu              sync.Mutex
+	shutdownStarted bool
+	disp            managedDispatcher
+	dispatcher      atomic.Pointer[managedDispatcher]
+	newDispatcher   func(cfg runtime.DispatcherConfig) (managedDispatcher, error)
+	apiOverride     func(userID int64) runtime.TGResponderAPI
 }
 
 func (lc *liveComposition) handleUpdate(ctx context.Context, u tg.UpdatesClass) error {
@@ -102,21 +107,29 @@ func (lc *liveComposition) handleUpdate(ctx context.Context, u tg.UpdatesClass) 
 	return (*dp).Handle(ctx, u)
 }
 
-func (lc *liveComposition) currentDispatcher() managedDispatcher {
-	dp := lc.dispatcher.Load()
-	if dp == nil {
-		return nil
-	}
-	return *dp
+func (lc *liveComposition) takeDispatcherForShutdown() managedDispatcher {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	lc.shutdownStarted = true
+	d := lc.disp
+	lc.disp = nil
+	return d
 }
 
 func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if lc.dispatcher.Load() != nil {
+	lc.mu.Lock()
+	if lc.shutdownStarted {
+		lc.mu.Unlock()
+		return context.Canceled
+	}
+	if lc.disp != nil {
+		lc.mu.Unlock()
 		return errors.New("orvex: duplicate OnAuthenticated invocation with live dispatcher")
 	}
+	lc.mu.Unlock()
 
 	var api runtime.TGResponderAPI
 	if lc.apiOverride != nil {
@@ -175,11 +188,18 @@ func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ 
 		_ = disp.Close(context.Background())
 		return fmt.Errorf("start dispatcher: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
+	lc.mu.Lock()
+	if lc.shutdownStarted || ctx.Err() != nil {
+		lc.mu.Unlock()
 		_ = disp.Close(context.Background())
-		return err
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
 	}
+	lc.disp = disp
 	lc.dispatcher.Store(&disp)
+	lc.mu.Unlock()
 	return nil
 }
 
@@ -256,12 +276,23 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 	if err != nil {
 		return fmt.Errorf("init task tracker: %w", err)
 	}
+	var mTracker managedTracker = tracker
+	if deps.newTracker != nil {
+		mTracker, err = deps.newTracker(runtime.TaskTrackerConfig{
+			MaxConcurrentTasks: 16,
+			RootCtx:            context.Background(),
+			Logger:             logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init managed task tracker: %w", err)
+		}
+	}
 	closeTrackerOnEarlyExit := true
 	defer func() {
 		if closeTrackerOnEarlyExit {
 			shutCtx, cancel := context.WithTimeout(context.Background(), tgCfg.ShutdownTimeout)
 			defer cancel()
-			_ = tracker.Close(shutCtx)
+			_ = mTracker.Close(shutCtx)
 		}
 	}()
 
@@ -346,7 +377,7 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 		waitRunDone = runDone
 	}
 
-	shutErr := orderedShutdown(shutCtx, runner, cancelRun, waitRunDone, comp.currentDispatcher, tracker, pools, logger, signaled)
+	shutErr := orderedShutdown(shutCtx, runner, cancelRun, waitRunDone, comp.takeDispatcherForShutdown, mTracker, pools, logger, signaled)
 	if runErr != nil && !(signaled && errors.Is(runErr, context.Canceled)) {
 		if shutErr != nil {
 			return errors.Join(runErr, shutErr)
