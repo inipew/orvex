@@ -22,15 +22,17 @@ type ClassAOrchestratorConfig struct {
 	API         runtime.TGResponderAPI
 	TaskTracker *runtime.TaskTracker
 	Logger      *zap.Logger
+	AFK         *AFKController
+	PMPermit    *PMPermitController
 	// ResolvePeer optionally resolves an InputPeerClass when Entities does not
 	// carry the peer's access_hash (e.g. from peerstore).
 	ResolvePeer func(ctx context.Context, w runtime.WorkItem) (tg.InputPeerClass, error)
 }
 
-// NewClassAHandler returns the single ClassAHandler orchestrator that parses
-// commands from WorkItems, builds an immutable CommandContext with a monotonic
-// DispatchedAt timestamp captured at update processing entry, and executes
-// commands exclusively through Registry.ExecuteCommand.
+// NewClassAHandler returns the single ClassAHandler orchestrator that enforces
+// P3-A passive-message and command ordering, builds an immutable CommandContext
+// with a monotonic DispatchedAt timestamp captured at update processing entry,
+// and executes commands exclusively through Registry.ExecuteCommand.
 func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runtime.WorkItem) error, error) {
 	if cfg.Registry == nil {
 		return nil, errors.New("builtin: registry must not be nil")
@@ -52,64 +54,102 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 			return nil
 		}
 		msg, ok := upd.Message.(*tg.Message)
-		if !ok || msg == nil || msg.Message == "" {
+		if !ok || msg == nil {
 			return nil
-		}
-
-		// Extract command name first, then parse arguments/flags against its FlagSpecs.
-		cmdName := runtime.ExtractCommandName(msg.Message, prefixes)
-		if cmdName == "" {
-			return nil
-		}
-		res, ok := cfg.Registry.LookupCommand(cmdName)
-		if !ok {
-			return nil
-		}
-		parsed, err := runtime.ParseCommand(msg.Message, prefixes, res.Command.Flags)
-		if err != nil {
-			return err
-		}
-
-		inputPeer, err := resolveInputPeer(ctx, w, cfg.ResolvePeer)
-		if err != nil || inputPeer == nil {
-			return err
-		}
-
-		resp, err := runtime.NewTGResponder(runtime.TGResponderConfig{
-			API:          cfg.API,
-			InputPeer:    inputPeer,
-			Peer:         w.Peer,
-			TriggerMsgID: msg.ID,
-			IsOutgoing:   msg.Out,
-			TaskTracker:  cfg.TaskTracker,
-		})
-		if err != nil {
-			return err
 		}
 
 		senderID := runtime.SenderIDFromMessage(msg)
-		cmdCtx := runtime.NewCommandContext(runtime.CommandContextParams{
-			Ctx:          ctx,
-			SelfID:       cfg.SelfID,
-			Peer:         w.Peer,
-			SenderID:     senderID,
-			MessageID:    msg.ID,
-			IsOutgoing:   msg.Out,
-			ChatTitle:    extractChatTitle(w.Peer, w.Entities),
-			IsBotSender:  isBotUser(senderID, w.Entities),
-			Parsed:       parsed,
-			RawText:      msg.Message,
-			Entities:     w.Entities,
-			DispatchedAt: dispatchedAt,
-			Responder:    resp,
-			Logger:       cfg.Logger,
-		})
+		isOwner := msg.Out || (senderID == cfg.SelfID && cfg.SelfID > 0)
+		isBot := isBotUser(senderID, w.Entities)
 
-		err = cfg.Registry.ExecuteCommand(cmdCtx)
-		if errors.Is(err, plugins.ErrCommandNotFound) || errors.Is(err, plugins.ErrPluginDisabled) {
-			return nil
+		cmdName := ""
+		if msg.Message != "" {
+			cmdName = runtime.ExtractCommandName(msg.Message, prefixes)
 		}
-		return err
+
+		var cachedResp runtime.Responder
+		getResponder := func() (runtime.Responder, error) {
+			if cachedResp != nil {
+				return cachedResp, nil
+			}
+			inputPeer, err := resolveInputPeer(ctx, w, cfg.ResolvePeer)
+			if err != nil {
+				return nil, err
+			}
+			if inputPeer == nil {
+				return nil, errors.New("builtin: unable to resolve InputPeer")
+			}
+			resp, err := runtime.NewTGResponder(runtime.TGResponderConfig{
+				API:          cfg.API,
+				InputPeer:    inputPeer,
+				Peer:         w.Peer,
+				TriggerMsgID: msg.ID,
+				IsOutgoing:   msg.Out,
+				TaskTracker:  cfg.TaskTracker,
+			})
+			if err != nil {
+				return nil, err
+			}
+			cachedResp = resp
+			return resp, nil
+		}
+
+		if isOwner {
+			// Clear AFK on any owner activity except the .afk command itself.
+			if cmdName != "afk" && cfg.AFK != nil {
+				cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+			}
+		} else {
+			// Incoming private message: PM Permit runs BEFORE command execution or AFK.
+			if w.Peer.Kind == runtime.PeerUser && cfg.PMPermit != nil {
+				allowed, err := cfg.PMPermit.CheckIncomingPM(ctx, cfg.SelfID, senderID, isBot, w.Peer, getResponder)
+				if err != nil || !allowed {
+					return err
+				}
+			}
+		}
+
+		if cmdName != "" {
+			if res, found := cfg.Registry.LookupCommand(cmdName); found {
+				parsed, err := runtime.ParseCommand(msg.Message, prefixes, res.Command.Flags)
+				if err != nil {
+					return err
+				}
+				resp, err := getResponder()
+				if err != nil {
+					return err
+				}
+				cmdCtx := runtime.NewCommandContext(runtime.CommandContextParams{
+					Ctx:          ctx,
+					SelfID:       cfg.SelfID,
+					Peer:         w.Peer,
+					SenderID:     senderID,
+					MessageID:    msg.ID,
+					IsOutgoing:   msg.Out,
+					ChatTitle:    extractChatTitle(w.Peer, w.Entities),
+					IsBotSender:  isBot,
+					Parsed:       parsed,
+					RawText:      msg.Message,
+					Entities:     w.Entities,
+					DispatchedAt: dispatchedAt,
+					Responder:    resp,
+					Logger:       cfg.Logger,
+				})
+				err = cfg.Registry.ExecuteCommand(cmdCtx)
+				if errors.Is(err, plugins.ErrCommandNotFound) || errors.Is(err, plugins.ErrPluginDisabled) {
+					return nil
+				}
+				return err
+			}
+		}
+
+		// Passive AFK auto-reply for non-owner, non-command messages.
+		if !isOwner && !isBot && cfg.AFK != nil {
+			if w.Peer.Kind == runtime.PeerUser || ((w.Peer.Kind == runtime.PeerChat || w.Peer.Kind == runtime.PeerChannel) && msg.Mentioned) {
+				return cfg.AFK.OnIncomingMessage(ctx, cfg.SelfID, w.Peer, getResponder)
+			}
+		}
+		return nil
 	}, nil
 }
 
