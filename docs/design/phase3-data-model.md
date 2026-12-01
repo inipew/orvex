@@ -1,7 +1,7 @@
 # ORVEX — Phase 3 Data Model & Persistence Contracts
 ## AFK, PM Permit, and Notes (`migrations.Phase3()`, Version 5)
 
-**Status:** Proposed (P3-A Design Closure)  
+**Status:** Approved — P3-A design closure  
 **DDL Owner:** `internal/store/migrations/migrations.go` (Zero DDL in `appstore` or plugins)
 
 ---
@@ -68,9 +68,9 @@ All limits are enforced inside `Writer` transactions on write **and** validated 
 - `owner_user_id > 0`, `peer_id > 0` required.
 - `DefaultPMMaxWarns = 3` (clamped `1..10`), `MaxPMMessageBytes = 1024`.
 - `MaxPMPeerEntriesPerOwner = 1000` (bounded tracking table).
-- `DefaultPMPeerTTL = 30 * 24 * time.Hour` (30 days for `pending` / `approved` expiry; `expires_at = 0` or future timestamp).
-- Expired `pending` rows are pruned opportunistically inside bounded `Writer` transactions (`DELETE FROM pmpermit_peers WHERE owner_user_id = ? AND status = 'pending' AND expires_at > 0 AND expires_at <= ? LIMIT 64`) and rejected on read if expired.
-- `RecordPMWarning(ctx, ownerID, peerID, maxWarns, nowUnix, ttl)`: atomic `Writer` transaction that checks `approved`/`blocked`, increments `warn_count`, transitions to `blocked` if `warn_count >= maxWarns`, and enforces `MaxPMPeerEntriesPerOwner`.
+- `DefaultPMPeerTTL = 30 * 24 * time.Hour` (30 days for `pending` / `approved` expiry). `blocked` rows are local suppression state and remain until explicitly disapproved/unblocked; they use `expires_at = 0` and count toward the 1000-row owner cap.
+- Expired `pending` **and** `approved` rows are pruned opportunistically, at most 64 keys per transaction. Implement this as a bounded `SELECT ... ORDER BY expires_at LIMIT 64` followed by deletes of those selected `(owner_user_id, peer_id)` keys in the same Writer transaction; do not rely on SQLite's optional `DELETE ... LIMIT` compile-time extension. Expired approvals are treated as unapproved on read even before pruning.
+- `RecordPMWarning(ctx, ownerID, peerID, maxWarns, nowUnix, ttl)`: atomic `Writer` transaction that treats an unexpired `approved` row as approved, treats an expired approval as unapproved, leaves a `blocked` row suppressed, increments the warning count for pending/unapproved peers, transitions to local `blocked` when `warn_count >= maxWarns`, and enforces `MaxPMPeerEntriesPerOwner`. A local `blocked` row is not a Telegram-level block.
 
 ### 2.3 Notes (`notes`)
 - `owner_user_id > 0` required.
