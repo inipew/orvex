@@ -91,6 +91,14 @@ func (r *TGResponder) withTimeout(ctx context.Context) (context.Context, context
 	return context.WithTimeout(ctx, r.cfg.RPCTimeout)
 }
 
+// InputPeer returns the resolved Telegram InputPeerClass for this responder.
+func (r *TGResponder) InputPeer() tg.InputPeerClass {
+	if r == nil {
+		return nil
+	}
+	return r.cfg.InputPeer
+}
+
 func (r *TGResponder) Reply(ctx context.Context, text string, opts ...ReplyOption) (int, error) {
 	o := ReplyOptions{ReplyToMsgID: r.cfg.TriggerMsgID}
 	for _, fn := range opts {

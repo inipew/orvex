@@ -307,7 +307,10 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 		t.Fatalf("normal outgoing message must auto-clear AFK, got (%+v, %v)", st, err)
 	}
 
-	// Approve/disapprove aliases (a / da / block).
+	// Approve/disapprove aliases (a / da / block). Reset strangerID first since blocked peers require unblock.
+	if _, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("pmpermit reset %d", strangerID)); err != nil {
+		t.Fatalf("pmpermit reset: %v", err)
+	}
 	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("a %d", strangerID)); err != nil || !strings.Contains(out, "Approved") {
 		t.Fatalf("a alias = (%q, %v)", out, err)
 	}
@@ -947,8 +950,8 @@ func TestPMPermitAutoApproveResetListAndSuppressionUX(t *testing.T) {
 	execOwnerCmd(peerAKey, 2, "hey peerA")
 
 	stA, found, err := env.store.GetPMPeer(ctx, ownerID, peerA, 1001)
-	if err != nil || !found || stA.Status != appstore.PMStatusApproved || stA.WarnCount != 0 {
-		t.Fatalf("peerA after outgoing owner PM = (%+v, %v, %v), want approved warns=0", stA, found, err)
+	if err != nil || !found || stA.Status != appstore.PMStatusBlocked || stA.WarnCount != 0 {
+		t.Fatalf("peerA after outgoing owner PM = (%+v, %v, %v), want blocked warns=0", stA, found, err)
 	}
 	// Replay outgoing update is idempotent.
 	execOwnerCmd(peerAKey, 2, "hey peerA")
@@ -958,8 +961,8 @@ func TestPMPermitAutoApproveResetListAndSuppressionUX(t *testing.T) {
 		t.Fatal("approved peer must not trigger responder")
 		return nil, nil
 	})
-	if err != nil || !allowed {
-		t.Fatalf("CheckIncomingPM(peerA) = (%v, %v), want (true, nil)", allowed, err)
+	if err != nil || allowed {
+		t.Fatalf("CheckIncomingPM(peerA) = (%v, %v), want (false, nil)", allowed, err)
 	}
 
 	// 3. Non-private peers and self-chat must never auto-approve.
@@ -1460,7 +1463,10 @@ func TestAFKReplyProvenanceAndOwnerMessageExclusion(t *testing.T) {
 
 	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
 	entities := runtime.EntityContext{
-		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerID, AccessHash: 1},
+		},
 	}
 
 	// 1. Incoming PM triggers AFK reply (ID 6001).
@@ -1547,7 +1553,10 @@ func TestBotSentProvenanceUpdatesContainersAndEviction(t *testing.T) {
 
 	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
 	entities := runtime.EntityContext{
-		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerID, AccessHash: 1},
+		},
 	}
 
 	for i, botMsgID := range []int{7001, 7002} {
@@ -1621,7 +1630,10 @@ func TestBotSentProvenanceSurvivesRestart(t *testing.T) {
 
 	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
 	entities := runtime.EntityContext{
-		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerID, AccessHash: 1},
+		},
 	}
 
 	if err := handler1(ctx, runtime.WorkItem{
@@ -1686,6 +1698,204 @@ func TestBotSentProvenanceConcurrentAccess(t *testing.T) {
 		t.Fatalf("expected latest recorded message 200 to be present")
 	}
 }
+
+type fakePMBlocker struct {
+	blockCalls      int
+	unblockCalls    int
+	lastBlockPeer   tg.InputPeerClass
+	lastUnblockPeer tg.InputPeerClass
+	blockErr        error
+	unblockErr      error
+}
+
+func (f *fakePMBlocker) BlockUser(_ context.Context, peer tg.InputPeerClass) error {
+	f.blockCalls++
+	f.lastBlockPeer = peer
+	return f.blockErr
+}
+
+func (f *fakePMBlocker) UnblockUser(_ context.Context, peer tg.InputPeerClass) error {
+	f.unblockCalls++
+	f.lastUnblockPeer = peer
+	return f.unblockErr
+}
+
+func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 7777
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 1, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	blocker := &fakePMBlocker{blockErr: errors.New("network timeout")}
+	env.pmpermit.SetTelegramBlocker(blocker)
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 777001}, nil
+	})
+
+	mock := tgmock.NewRequire(t)
+	// 1st incoming PM (max_warns=1) sends warning 1; 2nd incoming PM reaches threshold -> blocked + block_pending -> BlockUser.
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9100, Out: true})
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(mock),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: env.store,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerID, AccessHash: 1},
+		},
+	}
+
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 1, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM 1: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 2, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi 2"},
+		},
+	}); err != nil {
+		t.Fatalf("threshold incoming PM 2: %v", err)
+	}
+	if blocker.blockCalls != 1 {
+		t.Fatalf("blockCalls = %d, want 1", blocker.blockCalls)
+	}
+	rec, ok, err := env.store.GetPMPeer(ctx, ownerID, peerID, 1001)
+	if err != nil || !ok {
+		t.Fatalf("GetPMPeer: (%+v, %v, %v)", rec, ok, err)
+	}
+	if rec.Status != appstore.PMStatusBlocked || rec.TelegramBlockStatus != appstore.TGBlockFailed {
+		t.Fatalf("after failed block = (%s, %s), want (blocked, block_failed)", rec.Status, rec.TelegramBlockStatus)
+	}
+
+	// Non-PeerUser never triggers Telegram block.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  runtime.PeerKey{Kind: runtime.PeerChat, ID: 8888},
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 2, Out: false, PeerID: &tg.PeerChat{ChatID: 8888}, FromID: &tg.PeerUser{UserID: peerID}, Message: "group"},
+		},
+	}); err != nil {
+		t.Fatalf("group PM: %v", err)
+	}
+	if blocker.blockCalls != 1 {
+		t.Fatalf("group message must not trigger blockCalls, got %d", blocker.blockCalls)
+	}
+
+	// Retry succeeds -> telegram_blocked.
+	blocker.blockErr = nil
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9101, Out: true})
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 10, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit retry 7777"},
+		},
+	}); err != nil {
+		t.Fatalf(".pmpermit retry: %v", err)
+	}
+	if blocker.blockCalls != 2 {
+		t.Fatalf("blockCalls after retry = %d, want 2", blocker.blockCalls)
+	}
+	if u, ok := blocker.lastBlockPeer.(*tg.InputPeerUser); !ok || u.AccessHash != 777001 {
+		t.Fatalf("lastBlockPeer = %#v, want InputPeerUser with AccessHash=777001", blocker.lastBlockPeer)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1002)
+	if err != nil || rec.TelegramBlockStatus != appstore.TGBlockBlocked {
+		t.Fatalf("after retry = (%+v, %v), want telegram_blocked", rec, err)
+	}
+
+	// Manual outgoing owner message to blocked peer must NOT auto-approve.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  peer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 15, Out: true, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "manual msg"},
+		},
+	}); err != nil {
+		t.Fatalf("manual outgoing to blocked peer: %v", err)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1002)
+	if err != nil || rec.Status != appstore.PMStatusBlocked {
+		t.Fatalf("blocked peer after manual outgoing = (%+v, %v), want still blocked", rec, err)
+	}
+
+	// Block fails when peer cannot be resolved (no RPC called, status=block_failed).
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, _ int64) (tg.InputPeerClass, error) {
+		return nil, errors.New("peer not in cache")
+	})
+	if _, err := env.store.ResetPMPeer(ctx, ownerID, peerID, 1004, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("ResetPMPeer: %v", err)
+	}
+	prevCalls := blocker.blockCalls
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9104, Out: true})
+	for _, msgID := range []int{20, 21} {
+		ent := entities
+		if msgID == 21 {
+			ent = runtime.EntityContext{}
+		}
+		if err := handler(ctx, runtime.WorkItem{
+			Class:    runtime.ClassA,
+			Peer:     peer,
+			Entities: ent,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: msgID, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+			},
+		}); err != nil {
+			t.Fatalf("unresolvable block PM %d: %v", msgID, err)
+		}
+	}
+	if blocker.blockCalls != prevCalls {
+		t.Fatalf("expected no BlockUser RPC when peer resolution fails, got %d -> %d", prevCalls, blocker.blockCalls)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1005)
+	if err != nil || rec.Status != appstore.PMStatusBlocked || rec.TelegramBlockStatus != appstore.TGBlockFailed {
+		t.Fatalf("after unresolvable block = (%+v, %v), want (blocked, block_failed)", rec, err)
+	}
+
+	// PB-8: manual .pmpermit approve on a blocked peer must be rejected.
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9105, Out: true})
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 22, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit approve 7777"},
+		},
+	}); err != nil {
+		t.Fatalf(".pmpermit approve on blocked peer: %v", err)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1006)
+	if err != nil || rec.Status != appstore.PMStatusBlocked {
+		t.Fatalf("blocked peer after manual approve = (%+v, %v), want still blocked", rec, err)
+	}
+}
+
 type failingProvenanceStore struct {
 	recordErr error
 	lookupErr error

@@ -86,6 +86,7 @@ func defaultProductionDeps() productionDeps {
 }
 
 type liveComposition struct {
+	peerStore       *peerstore.SQLiteStorage
 	tgCfg           config.TelegramConfig
 	logger          *zap.Logger
 	registry        *plugins.Registry
@@ -206,6 +207,35 @@ func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ 
 				return nil, err
 			}
 			return resolved.InputPeer(), nil
+		}
+	}
+
+	if lc.p3.PMPermit != nil {
+		if tgClient, ok := api.(*tg.Client); ok {
+			lc.p3.PMPermit.SetTelegramBlocker(builtin.TGClientBlocker{API: tgClient})
+		}
+		if resolvePeer != nil || lc.peerStore != nil {
+			lc.p3.PMPermit.SetUserPeerResolver(func(ctx context.Context, userID int64) (tg.InputPeerClass, error) {
+				var resolveErr error
+				if resolvePeer != nil {
+					ip, err := resolvePeer(ctx, runtime.WorkItem{
+						Peer: runtime.PeerKey{Kind: runtime.PeerUser, ID: userID},
+					})
+					if err == nil && ip != nil {
+						return ip, nil
+					}
+					resolveErr = err
+				}
+				if lc.peerStore != nil {
+					if val, ok, err := lc.peerStore.Find(ctx, peers.Key{Prefix: "users_", ID: userID}); err == nil && ok {
+						return &tg.InputPeerUser{UserID: userID, AccessHash: val.AccessHash}, nil
+					}
+				}
+				if resolveErr != nil {
+					return nil, resolveErr
+				}
+				return nil, fmt.Errorf("peer %d not found in PeersManager or peerstore", userID)
+			})
 		}
 	}
 
@@ -371,6 +401,7 @@ func runProductionWithDeps(ctx context.Context, deps productionDeps) error {
 
 	floodWait := tgadapter.NewFloodWaitMW(tgadapter.FloodWaitOptions{})
 	comp := &liveComposition{
+		peerStore:     peerStore,
 		tgCfg:         tgCfg,
 		logger:        logger,
 		registry:      registry,
