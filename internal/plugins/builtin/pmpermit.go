@@ -695,7 +695,7 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 		updated, stateErr := p.store.FailPMUnblock(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix(), safeErr)
 		if stateErr != nil {
 			if p.logger != nil {
-				p.logger.Warn("pmpermit telegram unblock peer resolution failed and state persist failed", zap.Int64("peer_id", targetID), zap.String("err_category", safeErr), zap.Error(err), zap.Error(stateErr))
+				p.logger.Warn("pmpermit telegram unblock peer resolution failed and state persist failed", zap.Int64("peer_id", targetID), zap.String("err_category", safeErr), zap.Error(err), zap.NamedError("state_error", stateErr))
 			}
 			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock failed for peer %d (%s), and saving the failure state also failed. Local suppression remains active; retry after the pending operation expires.", targetID, safeErr))
 			return rErr
@@ -734,7 +734,7 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 	if err != nil {
 		marked, markErr := p.store.MarkPMUnblockPersistFailed(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix())
 		if p.logger != nil {
-			p.logger.Warn("pmpermit telegram unblock succeeded but complete persist failed", zap.Int64("peer_id", targetID), zap.Error(err), zap.Bool("recovery_marker_saved", marked), zap.Error(markErr))
+			p.logger.Warn("pmpermit telegram unblock succeeded but complete persist failed", zap.Int64("peer_id", targetID), zap.Error(err), zap.Bool("recovery_marker_saved", marked), zap.NamedError("recovery_marker_error", markErr))
 		}
 		if markErr != nil {
 			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock was sent for peer %d, but saving local recovery state also failed. Local suppression remains active; retry after the pending operation expires.", targetID))
