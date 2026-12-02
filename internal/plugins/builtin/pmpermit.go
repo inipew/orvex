@@ -197,11 +197,12 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 		}
 
 	case "list":
+		const maxPMListPage = appstore.MaxPMPeerEntriesPerOwner / appstore.MaxPMPeerListLimit
 		page := 1
 		if len(restArgs) > 0 {
 			parsedPage, pErr := strconv.Atoi(strings.TrimSpace(restArgs[0]))
-			if pErr != nil || parsedPage <= 0 {
-				_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: pmpermit list [page]")
+			if pErr != nil || parsedPage < 1 || parsedPage > maxPMListPage {
+				_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Usage: pmpermit list [page 1-%d]", maxPMListPage))
 				return rErr
 			}
 			page = parsedPage
@@ -327,6 +328,12 @@ func (p *PMPermitController) CheckIncomingPM(
 	nowUnix := p.nowFn().Unix()
 	st, replayed, err := p.store.RecordPMWarning(ctx, selfID, senderID, msgID, cfg.MaxWarns, nowUnix, appstore.DefaultPMPeerTTL)
 	if err != nil {
+		if errors.Is(err, appstore.ErrPMPeerLimitExceeded) {
+			if p.logger != nil {
+				p.logger.Warn("pmpermit peer limit reached; suppressing new peer locally without warning", zap.Int64("peer_id", senderID))
+			}
+			return false, nil
+		}
 		if p.logger != nil {
 			p.logger.Warn("pmpermit record warning failed", zap.Error(err))
 		}

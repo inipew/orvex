@@ -1157,6 +1157,12 @@ func TestPMPermitPaginationAndCapReachedNonFatal(t *testing.T) {
 	if err != nil || !strings.Contains(out2, "page 2, showing 5") || strings.Contains(out2, ".pmpermit list 3") {
 		t.Fatalf("list page 2 = (%q, %v)", out2, err)
 	}
+	for _, badPage := range []string{"0", "21", "9223372036854775807"} {
+		outBad, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, "pmpermit list "+badPage)
+		if err != nil || !strings.Contains(outBad, "page 1-20") || strings.Contains(outBad, "Tracked PM peers") {
+			t.Fatalf("list page %s = (%q, %v), want page 1-20 usage", badPage, outBad, err)
+		}
+	}
 
 	// 2. Fill up to MaxPMPeerEntriesPerOwner (1000), including a suppressed peer.
 	if err := env.store.SetPMPeerStatus(ctx, ownerID, 9000, appstore.PMStatusBlocked, 2000, 0); err != nil {
@@ -1181,14 +1187,15 @@ func TestPMPermitPaginationAndCapReachedNonFatal(t *testing.T) {
 	if _, ok, err := env.store.GetPMPeer(ctx, ownerID, overflowPeer, 3000); err != nil || ok {
 		t.Fatalf("overflow peer must not be approved: (ok=%v, err=%v)", ok, err)
 	}
+	respOverflow := &failingReplyResponder{}
 	allowed, err := env.pmpermit.CheckIncomingPM(ctx, ownerID, overflowPeer, 500, false, overflowKey, func() (runtime.Responder, error) {
-		return &failingReplyResponder{}, nil
+		return respOverflow, nil
 	})
-	if err != nil && !errors.Is(err, appstore.ErrPMPeerLimitExceeded) {
-		t.Fatalf("CheckIncomingPM(overflow) unexpected err = %v", err)
+	if err != nil || allowed {
+		t.Fatalf("CheckIncomingPM(overflow) = (%v, %v), want (false, nil) fail-closed local suppression", allowed, err)
 	}
-	if allowed {
-		t.Fatal("overflow peer must not be allowed")
+	if len(respOverflow.replies) != 0 {
+		t.Fatalf("overflow peer must not receive unrecorded warning, got %d replies", len(respOverflow.replies))
 	}
 }
 
