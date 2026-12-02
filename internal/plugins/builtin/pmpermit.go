@@ -97,6 +97,7 @@ type PMPermitController struct {
 	onNoticeSent       func(peer runtime.PeerKey, msgID int)
 	resolveUser        func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
 	resolveBlockedUser func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
+	locale             string
 	claimSeq           atomic.Uint64
 	nowFn              func() time.Time
 	logger             *zap.Logger
@@ -132,6 +133,13 @@ func (p *PMPermitController) SetUserPeerResolver(fn func(ctx context.Context, us
 func (p *PMPermitController) SetBlockedUserPeerResolver(fn func(ctx context.Context, userID int64) (tg.InputPeerClass, error)) {
 	if p != nil {
 		p.resolveBlockedUser = fn
+	}
+}
+
+// SetLocale configures the locale used for final block notices ("en" or "id").
+func (p *PMPermitController) SetLocale(locale string) {
+	if p != nil {
+		p.locale = strings.TrimSpace(locale)
 	}
 }
 
@@ -800,7 +808,9 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock failed for peer %d (%s); local suppression remains active.", targetID, safeErr))
 		return rErr
 	}
-	if err := p.blocker.UnblockUser(c.Ctx, inputPeer); err != nil && !isAlreadyUnblockedError(err) {
+	rpcCtx, cancel := context.WithTimeout(c.Ctx, pmExternalRPCTimeout)
+	defer cancel()
+	if err := p.blocker.UnblockUser(rpcCtx, inputPeer); err != nil && !isAlreadyUnblockedError(err) {
 		safeErr := sanitizeTGError(err)
 		updated, stateErr := p.store.FailPMUnblock(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix(), safeErr)
 		if stateErr != nil {
@@ -859,7 +869,7 @@ func (p *PMPermitController) executeFinalBlockNotice(ctx context.Context, selfID
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, pmExternalRPCTimeout)
 	defer cancel()
-	if err := sendNotice(rpcCtx, finalBlockNoticeForLocale("")); err != nil {
+	if err := sendNotice(rpcCtx, finalBlockNoticeForLocale(p.locale)); err != nil {
 		safeErr := sanitizeTGError(err)
 		if _, fErr := p.store.FinishPMBlockNotice(ctx, selfID, peerID, claimToken, appstore.BlockNoticeFailed, p.nowFn().Unix(), safeErr); fErr != nil && p.logger != nil {
 			p.logger.Warn("pmpermit final block notice send failed and persist failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err), zap.NamedError("persist_error", fErr))

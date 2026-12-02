@@ -2392,6 +2392,176 @@ func TestPMPermitLifecycleSafetyValidationAndUX(t *testing.T) {
 	}
 }
 
+type deadlineCheckingBlocker struct {
+	blockHasDeadline   bool
+	unblockHasDeadline bool
+	unblockErr         error
+}
+
+func (d *deadlineCheckingBlocker) BlockUser(ctx context.Context, _ tg.InputPeerClass) error {
+	_, d.blockHasDeadline = ctx.Deadline()
+	return nil
+}
+
+func (d *deadlineCheckingBlocker) UnblockUser(ctx context.Context, _ tg.InputPeerClass) error {
+	_, d.unblockHasDeadline = ctx.Deadline()
+	return d.unblockErr
+}
+
+func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 9960
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 1, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	blocker := &deadlineCheckingBlocker{}
+	env.pmpermit.SetTelegramBlocker(blocker)
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 996001}, nil
+	})
+	env.pmpermit.SetBlockedUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 996001}, nil
+	})
+
+	// Seed telegram_blocked peer.
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerID, 1, 1, 1000, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerID, 2, 1, 1001, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 2: %v", err)
+	}
+	if err := env.store.SetPMTelegramBlockStatus(ctx, ownerID, peerID, appstore.TGBlockBlocked, 1002, ""); err != nil {
+		t.Fatalf("SetPMTelegramBlockStatus: %v", err)
+	}
+
+	// AT-15 & AT-16: reset -> auto-approve and manual approve must both be rejected while telegram_blocked.
+	now := time.Now().Unix()
+	if okReset, err := env.store.ResetPMPeer(ctx, ownerID, peerID, now, appstore.DefaultPMPeerTTL); err != nil || !okReset {
+		t.Fatalf("ResetPMPeer = (%v, %v), want (true, nil)", okReset, err)
+	}
+	if err := env.pmpermit.OnOutgoingPM(ctx, ownerID, runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}); err != nil {
+		t.Fatalf("OnOutgoingPM: %v", err)
+	}
+	rec, ok, err := env.store.GetPMPeer(ctx, ownerID, peerID, now)
+	if err != nil || !ok || rec.Status != appstore.PMStatusPending {
+		t.Fatalf("AT-15 auto-approve after reset = (%+v, %v, %v), want still pending", rec, ok, err)
+	}
+	approved, err := env.store.ApprovePMPeerIfNotBlocked(ctx, ownerID, peerID, now, appstore.DefaultPMPeerTTL)
+	if err != nil || approved {
+		t.Fatalf("AT-16 manual approve after reset = (%v, %v), want (false, nil)", approved, err)
+	}
+
+	// AT-21 & AT-22: UnblockUser receives deadline and persists timeout failure via c.Ctx.
+	blocker.unblockErr = context.DeadlineExceeded
+	mock := tgmock.NewRequire(t)
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9801, Out: true})
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(mock),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: env.store,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	entities := runtime.EntityContext{Users: []tg.UserClass{&tg.User{ID: ownerID, AccessHash: 1}, &tg.User{ID: peerID, AccessHash: 996001}}}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update:   &tg.UpdateNewMessage{Message: &tg.Message{ID: 10, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 9960"}},
+	}); err != nil {
+		t.Fatalf("unblock timeout: %v", err)
+	}
+	if !blocker.unblockHasDeadline {
+		t.Fatalf("expected UnblockUser to receive context deadline")
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, now+1)
+	if err != nil || rec.TelegramBlockStatus != appstore.TGUnblockFailed || rec.TelegramBlockError != "timeout" {
+		t.Fatalf("AT-22 after unblock timeout = (%+v, %v), want (unblock_failed, timeout)", rec, err)
+	}
+
+	// AT-17: Unblock succeeds -> manual approve is now allowed.
+	blocker.unblockErr = nil
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9802, Out: true})
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update:   &tg.UpdateNewMessage{Message: &tg.Message{ID: 11, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 9960"}},
+	}); err != nil {
+		t.Fatalf("unblock success: %v", err)
+	}
+	approved, err = env.store.ApprovePMPeerIfNotBlocked(ctx, ownerID, peerID, now+2, appstore.DefaultPMPeerTTL)
+	if err != nil || !approved {
+		t.Fatalf("AT-17 approve after unblock = (%v, %v), want (true, nil)", approved, err)
+	}
+
+	// AT-18, AT-19, AT-20: Reset rejected while claim active, allowed after 30s stale lease.
+	const stalePeerID int64 = 9961
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, stalePeerID, 20, 1, 5000, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning stale 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, stalePeerID, 21, 1, 5001, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning stale 2: %v", err)
+	}
+	if claimed, err := env.store.ClaimPMBlockNotice(ctx, ownerID, stalePeerID, 5010, "n-active"); err != nil || !claimed {
+		t.Fatalf("ClaimPMBlockNotice = (%v, %v)", claimed, err)
+	}
+	if _, err := env.store.ResetPMPeer(ctx, ownerID, stalePeerID, 5020, appstore.DefaultPMPeerTTL); !errors.Is(err, appstore.ErrPMOperationInFlight) {
+		t.Fatalf("AT-18 reset during active notice claim = %v, want ErrPMOperationInFlight", err)
+	}
+	if okReset, err := env.store.ResetPMPeer(ctx, ownerID, stalePeerID, 5045, appstore.DefaultPMPeerTTL); err != nil || !okReset {
+		t.Fatalf("AT-19 reset after stale notice claim = (%v, %v), want (true, nil)", okReset, err)
+	}
+
+	// AT-23 & AT-24: Locale id and en actually delivered through responder.
+	for _, tc := range []struct {
+		locale string
+		pid    int64
+		want   string
+	}{
+		{"id", 9962, "Pemberitahuan Pemblokiran"},
+		{"en", 9963, "Block Notice"},
+	} {
+		env.pmpermit.SetLocale(tc.locale)
+		var captured string
+		mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9810, Out: true})
+		mock.ExpectFunc(func(b bin.Encoder) {
+			if req, ok := b.(*tg.MessagesSendMessageRequest); ok {
+				captured = req.Message
+			}
+		}).ThenResult(&tg.UpdateShortSentMessage{ID: 9811, Out: true})
+
+		pKey := runtime.PeerKey{Kind: runtime.PeerUser, ID: tc.pid}
+		ent := runtime.EntityContext{Users: []tg.UserClass{&tg.User{ID: tc.pid, AccessHash: 996201}}}
+		for _, mid := range []int{1, 2} {
+			if err := handler(ctx, runtime.WorkItem{
+				Class:    runtime.ClassA,
+				Peer:     pKey,
+				Entities: ent,
+				Update:   &tg.UpdateNewMessage{Message: &tg.Message{ID: mid, Out: false, PeerID: &tg.PeerUser{UserID: tc.pid}, FromID: &tg.PeerUser{UserID: tc.pid}, Message: "hi"}},
+			}); err != nil {
+				t.Fatalf("locale %s PM %d: %v", tc.locale, mid, err)
+			}
+		}
+		if !strings.Contains(captured, tc.want) {
+			t.Fatalf("locale %s delivered %q, want substring %q", tc.locale, captured, tc.want)
+		}
+		if !blocker.blockHasDeadline {
+			t.Fatalf("expected BlockUser to receive context deadline")
+		}
+	}
+}
+
 type failingProvenanceStore struct {
 	recordErr error
 	lookupErr error
