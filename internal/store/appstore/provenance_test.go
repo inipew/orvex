@@ -79,3 +79,90 @@ func TestBotSentProvenanceReopenRetentionAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestBotSentProvenanceHardCapAndLookupExpiry(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "provenance_cap.db")
+	pools, err := sqlite.OpenPools(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.OpenPools: %v", err)
+	}
+	defer func() { _ = pools.Close() }()
+	if _, err := sqlite.Migrate(ctx, pools.Writer, migrations.Phase3()); err != nil {
+		t.Fatalf("sqlite.Migrate: %v", err)
+	}
+	st, err := NewSQLiteStore(pools)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+
+	const ownerID int64 = 200
+	const peerID int64 = 7777
+	now := time.Now().Unix()
+
+	// DP6-C2: expired row inserted directly without pruning must still be rejected on lookup.
+	expiredAt := now - int64(DefaultBotSentTTL.Seconds()) - 60
+	if _, err := pools.Writer.ExecContext(ctx,
+		`INSERT INTO bot_sent_messages (owner_user_id, peer_kind, peer_id, msg_id, sent_at) VALUES (?, 1, ?, 999999, ?)`,
+		ownerID, peerID, expiredAt,
+	); err != nil {
+		t.Fatalf("insert expired row: %v", err)
+	}
+	hit, err := st.IsBotSentMessage(ctx, ownerID, 1, peerID, 999999)
+	if err != nil || hit {
+		t.Fatalf("IsBotSentMessage(unpruned expired row) = (%v, %v), want (false, nil)", hit, err)
+	}
+	// Clean up the expired test row before testing the 10,000 hard cap.
+	if _, err := pools.Writer.ExecContext(ctx, `DELETE FROM bot_sent_messages WHERE owner_user_id = ?`, ownerID); err != nil {
+		t.Fatalf("cleanup expired row: %v", err)
+	}
+
+	// DP6-C1: seed MaxBotSentMessagesPerOwner rows, then add 5 more via RecordBotSentMessage.
+	tx, err := pools.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO bot_sent_messages (owner_user_id, peer_kind, peer_id, msg_id, sent_at) VALUES (?, 1, ?, ?, ?)`,
+	)
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	for i := 1; i <= MaxBotSentMessagesPerOwner; i++ {
+		if _, err := stmt.ExecContext(ctx, ownerID, peerID, i, now+int64(i)); err != nil {
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit seed: %v", err)
+	}
+
+	for i := 1; i <= 5; i++ {
+		msgID := MaxBotSentMessagesPerOwner + i
+		if err := st.RecordBotSentMessage(ctx, ownerID, 1, peerID, msgID, now+int64(msgID)); err != nil {
+			t.Fatalf("RecordBotSentMessage(%d): %v", msgID, err)
+		}
+	}
+
+	var count int
+	if err := pools.Reader.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM bot_sent_messages WHERE owner_user_id = ?`, ownerID,
+	).Scan(&count); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if count != MaxBotSentMessagesPerOwner {
+		t.Fatalf("row count = %d, want %d", count, MaxBotSentMessagesPerOwner)
+	}
+	for i := 1; i <= 5; i++ {
+		oldHit, err := st.IsBotSentMessage(ctx, ownerID, 1, peerID, i)
+		if err != nil || oldHit {
+			t.Fatalf("oldest row %d should be evicted, got (%v, %v)", i, oldHit, err)
+		}
+		newID := MaxBotSentMessagesPerOwner + i
+		newHit, err := st.IsBotSentMessage(ctx, ownerID, 1, peerID, newID)
+		if err != nil || !newHit {
+			t.Fatalf("newest row %d should remain, got (%v, %v)", newID, newHit, err)
+		}
+	}
+}
