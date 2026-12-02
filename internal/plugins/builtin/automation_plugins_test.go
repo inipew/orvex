@@ -1940,8 +1940,9 @@ func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
 	}
 	ch := make(chan unblockRes, 2)
 	for i := 0; i < 2; i++ {
+		idx := i
 		go func() {
-			_, bErr := env.store.BeginPMUnblock(ctx, ownerID, peerID, 1007)
+			_, bErr := env.store.BeginPMUnblock(ctx, ownerID, peerID, 1007, fmt.Sprintf("conc-%d", idx))
 			ch <- unblockRes{err: bErr}
 		}()
 	}
@@ -2071,11 +2072,11 @@ func TestPMPermitCP1ToCP4SafetyAndRecovery(t *testing.T) {
 
 	// 4. Unblock RPC succeeds but CompletePMUnblock fails -> MarkPMUnblockPersistFailed keeps unblock_pending
 	// and allows explicit .pmpermit unblock recovery.
-	if _, err := env.store.BeginPMUnblock(ctx, ownerID, peerCrashID, 3010); err != nil {
+	if _, err := env.store.BeginPMUnblock(ctx, ownerID, peerCrashID, 3010, "tok-unblock-1"); err != nil {
 		t.Fatalf("BeginPMUnblock: %v", err)
 	}
-	if err := env.store.MarkPMUnblockPersistFailed(ctx, ownerID, peerCrashID, 3011); err != nil {
-		t.Fatalf("MarkPMUnblockPersistFailed: %v", err)
+	if okMark, err := env.store.MarkPMUnblockPersistFailed(ctx, ownerID, peerCrashID, "tok-unblock-1", 3011); err != nil || !okMark {
+		t.Fatalf("MarkPMUnblockPersistFailed = (%v, %v), want (true, nil)", okMark, err)
 	}
 	// Verify unblock-specific resolver is used when normal resolver fails.
 	env.pmpermit.SetUserPeerResolver(func(_ context.Context, _ int64) (tg.InputPeerClass, error) {
@@ -2100,6 +2101,64 @@ func TestPMPermitCP1ToCP4SafetyAndRecovery(t *testing.T) {
 	recCrash, _, err = env.store.GetPMPeer(ctx, ownerID, peerCrashID, 3012)
 	if err != nil || recCrash.Status != appstore.PMStatusPending || recCrash.TelegramBlockStatus != appstore.TGBlockNotRequested {
 		t.Fatalf("after unblock recovery = (%+v, %v), want (pending, not_requested)", recCrash, err)
+	}
+
+	// 5. Deterministic barrier test: Unblock A exceeds lease -> Unblock B takes over ->
+	// A finishes with error and must NOT overwrite B's unblock_pending state.
+	const peerRaceID int64 = 8803
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerRaceID, 40, 1, 4000, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning race 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerRaceID, 41, 1, 4001, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning race 2: %v", err)
+	}
+
+	aStarted := make(chan struct{})
+	bTookOver := make(chan struct{})
+	aDone := make(chan bool, 1)
+	bDone := make(chan bool, 1)
+
+	go func() {
+		if _, bErr := env.store.BeginPMUnblock(ctx, ownerID, peerRaceID, 4010, "tok-A"); bErr != nil {
+			t.Errorf("BeginPMUnblock A: %v", bErr)
+			aDone <- false
+			return
+		}
+		close(aStarted)
+		<-bTookOver
+		// A's RPC fails late and tries to mark TGUnblockFailed with stale token A.
+		updated, fErr := env.store.FailPMUnblock(ctx, ownerID, peerRaceID, "tok-A", 4050, "rpc_error")
+		if fErr != nil {
+			t.Errorf("FailPMUnblock A: %v", fErr)
+		}
+		aDone <- updated
+	}()
+
+	<-aStarted
+	if _, bErr := env.store.BeginPMUnblock(ctx, ownerID, peerRaceID, 4045, "tok-B"); bErr != nil {
+		t.Fatalf("BeginPMUnblock B (lease takeover): %v", bErr)
+	}
+	close(bTookOver)
+
+	if <-aDone {
+		t.Fatalf("stale Unblock A must not overwrite B's unblock_pending state")
+	}
+	recRace, _, err := env.store.GetPMPeer(ctx, ownerID, peerRaceID, 4051)
+	if err != nil || recRace.Status != appstore.PMStatusBlocked || recRace.TelegramBlockStatus != appstore.TGUnblockPending {
+		t.Fatalf("state after stale A failure = (%+v, %v), want (blocked, unblock_pending)", recRace, err)
+	}
+
+	// B completes successfully with tok-B.
+	completed, cErr := env.store.CompletePMUnblock(ctx, ownerID, peerRaceID, "tok-B", 4055)
+	if cErr != nil || !completed {
+		t.Fatalf("CompletePMUnblock B = (%v, %v), want (true, nil)", completed, cErr)
+	}
+	bDone <- completed
+	<-bDone
+
+	recRace, _, err = env.store.GetPMPeer(ctx, ownerID, peerRaceID, 4056)
+	if err != nil || recRace.Status != appstore.PMStatusPending || recRace.TelegramBlockStatus != appstore.TGBlockNotRequested {
+		t.Fatalf("final state after B completion = (%+v, %v), want (pending, not_requested)", recRace, err)
 	}
 }
 

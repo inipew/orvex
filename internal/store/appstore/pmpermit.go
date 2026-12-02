@@ -722,20 +722,22 @@ func (s *SQLiteStore) ApprovePMPeerIfNotBlocked(ctx context.Context, ownerUserID
 }
 
 // BeginPMUnblock atomically transitions a locally blocked peer's Telegram status
-// to unblock_pending while keeping local status = blocked. It rejects concurrent
-// invocations unless the prior unblock_pending state failed persistence or is stale.
-func (s *SQLiteStore) BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64) (PMPeerState, error) {
-	if ownerUserID <= 0 || peerID == 0 {
-		return PMPeerState{}, fmt.Errorf("%w: invalid owner or peer id", ErrPMConfigInvalid)
+// to unblock_pending while keeping local status = blocked and binding ownership
+// to claimToken. It rejects concurrent invocations unless the prior
+// unblock_pending state failed persistence or is stale.
+func (s *SQLiteStore) BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (PMPeerState, error) {
+	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
+		return PMPeerState{}, fmt.Errorf("%w: invalid unblock claim parameters", ErrPMConfigInvalid)
 	}
 	const unblockStaleSeconds = 30
 	staleCutoff := nowUnix - unblockStaleSeconds
+	inflightMarker := "inflight:" + claimToken
 	res, err := s.pools.Writer.ExecContext(ctx,
 		`UPDATE pmpermit_peers
-		 SET telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ''
+		 SET telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ?
 		 WHERE owner_user_id = ? AND peer_id = ? AND status = ?
 		   AND (telegram_block_status != ? OR telegram_block_error = 'complete_persist_failed' OR telegram_block_updated_at <= ?)`,
-		string(TGUnblockPending), nowUnix,
+		string(TGUnblockPending), nowUnix, inflightMarker,
 		ownerUserID, peerID, string(PMStatusBlocked),
 		string(TGUnblockPending), staleCutoff,
 	)
@@ -755,49 +757,85 @@ func (s *SQLiteStore) BeginPMUnblock(ctx context.Context, ownerUserID, peerID, n
 		Status:                 PMStatusBlocked,
 		TelegramBlockStatus:    TGUnblockPending,
 		TelegramBlockUpdatedAt: nowUnix,
+		TelegramBlockError:     inflightMarker,
 	}, nil
 }
 
-// MarkPMUnblockPersistFailed marks an unblock_pending peer so explicit recovery can
-// immediately re-run .pmpermit unblock when CompletePMUnblock failed after RPC success.
-func (s *SQLiteStore) MarkPMUnblockPersistFailed(ctx context.Context, ownerUserID, peerID, nowUnix int64) error {
-	if ownerUserID <= 0 || peerID == 0 {
-		return fmt.Errorf("%w: invalid owner or peer id", ErrPMConfigInvalid)
+// FailPMUnblock conditionally records TGUnblockFailed only if claimToken still
+// owns the unblock_pending operation.
+func (s *SQLiteStore) FailPMUnblock(ctx context.Context, ownerUserID, peerID int64, claimToken string, updatedAt int64, safeErr string) (bool, error) {
+	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
+		return false, fmt.Errorf("%w: invalid unblock fail parameters", ErrPMConfigInvalid)
 	}
-	_, err := s.pools.Writer.ExecContext(ctx,
+	inflightMarker := "inflight:" + claimToken
+	res, err := s.pools.Writer.ExecContext(ctx,
+		`UPDATE pmpermit_peers
+		 SET telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ?
+		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND telegram_block_status = ? AND telegram_block_error = ?`,
+		string(TGUnblockFailed), updatedAt, safeErr,
+		ownerUserID, peerID, string(PMStatusBlocked), string(TGUnblockPending), inflightMarker,
+	)
+	if err != nil {
+		return false, fmt.Errorf("appstore: fail pmpermit unblock: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("appstore: fail pmpermit unblock rows: %w", err)
+	}
+	return n > 0, nil
+}
+
+// MarkPMUnblockPersistFailed marks an unblock_pending peer owned by claimToken
+// so explicit recovery can immediately re-run .pmpermit unblock when CompletePMUnblock
+// failed after RPC success.
+func (s *SQLiteStore) MarkPMUnblockPersistFailed(ctx context.Context, ownerUserID, peerID int64, claimToken string, nowUnix int64) (bool, error) {
+	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
+		return false, fmt.Errorf("%w: invalid unblock persist-failed parameters", ErrPMConfigInvalid)
+	}
+	inflightMarker := "inflight:" + claimToken
+	res, err := s.pools.Writer.ExecContext(ctx,
 		`UPDATE pmpermit_peers
 		 SET telegram_block_updated_at = ?, telegram_block_error = 'complete_persist_failed'
-		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND telegram_block_status = ?`,
-		nowUnix, ownerUserID, peerID, string(PMStatusBlocked), string(TGUnblockPending),
+		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND telegram_block_status = ? AND telegram_block_error = ?`,
+		nowUnix, ownerUserID, peerID, string(PMStatusBlocked), string(TGUnblockPending), inflightMarker,
 	)
-	return err
+	if err != nil {
+		return false, fmt.Errorf("appstore: mark pmpermit unblock persist failed: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("appstore: mark pmpermit unblock persist failed rows: %w", err)
+	}
+	return n > 0, nil
 }
 
 // CompletePMUnblock atomically resets a peer from blocked/unblock_pending to pending
-// with zeroed warning/replay markers and telegram_block_status = not_requested.
-func (s *SQLiteStore) CompletePMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64) error {
-	if ownerUserID <= 0 || peerID == 0 {
-		return fmt.Errorf("%w: invalid owner or peer id", ErrPMConfigInvalid)
+// with zeroed warning/replay markers and telegram_block_status = not_requested,
+// only if claimToken still owns the unblock_pending operation.
+func (s *SQLiteStore) CompletePMUnblock(ctx context.Context, ownerUserID, peerID int64, claimToken string, nowUnix int64) (bool, error) {
+	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
+		return false, fmt.Errorf("%w: invalid unblock complete parameters", ErrPMConfigInvalid)
 	}
 	nextExpires := nowUnix + int64(DefaultPMPeerTTL.Seconds())
+	inflightMarker := "inflight:" + claimToken
 	res, err := s.pools.Writer.ExecContext(ctx,
 		`UPDATE pmpermit_peers
 		 SET status = ?, warn_count = 0, last_warn_at = 0, last_warn_msg_id = 0, last_warn_sent = 0,
 		     expires_at = ?, updated_at = ?,
 		     telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ''
-		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND telegram_block_status = ?`,
+		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND telegram_block_status = ? AND telegram_block_error = ?`,
 		string(PMStatusPending), nextExpires, nowUnix,
 		string(TGBlockNotRequested), nowUnix,
-		ownerUserID, peerID, string(PMStatusBlocked), string(TGUnblockPending),
+		ownerUserID, peerID, string(PMStatusBlocked), string(TGUnblockPending), inflightMarker,
 	)
 	if err != nil {
-		return fmt.Errorf("appstore: complete pmpermit unblock: %w", err)
+		return false, fmt.Errorf("appstore: complete pmpermit unblock: %w", err)
 	}
 	n, err := res.RowsAffected()
-	if err == nil && n == 0 {
-		return sql.ErrNoRows
+	if err != nil {
+		return false, fmt.Errorf("appstore: complete pmpermit unblock rows: %w", err)
 	}
-	return nil
+	return n > 0, nil
 }
 
 // ClaimPMTelegramBlock atomically claims the right to execute Telegram contacts.block

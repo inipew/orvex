@@ -38,9 +38,10 @@ type PMPermitStore interface {
 	SetPMTelegramBlockStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.TelegramBlockStatus, updatedAt int64, safeErr string) error
 	ClaimPMTelegramBlock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (bool, error)
 	FinishPMTelegramBlock(ctx context.Context, ownerUserID, peerID int64, claimToken string, nextStatus appstore.TelegramBlockStatus, updatedAt int64, safeErr string) (bool, error)
-	BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64) (appstore.PMPeerState, error)
-	MarkPMUnblockPersistFailed(ctx context.Context, ownerUserID, peerID, nowUnix int64) error
-	CompletePMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64) error
+	BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (appstore.PMPeerState, error)
+	FailPMUnblock(ctx context.Context, ownerUserID, peerID int64, claimToken string, updatedAt int64, safeErr string) (bool, error)
+	MarkPMUnblockPersistFailed(ctx context.Context, ownerUserID, peerID int64, claimToken string, nowUnix int64) (bool, error)
+	CompletePMUnblock(ctx context.Context, ownerUserID, peerID int64, claimToken string, nowUnix int64) (bool, error)
 }
 
 // PMTelegramBlocker performs Telegram-side contacts.block and contacts.unblock RPCs
@@ -669,7 +670,8 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 		_, rErr := c.Responder.EditOrReply(c.Ctx, "Telegram unblock is not configured.")
 		return rErr
 	}
-	if _, err := p.store.BeginPMUnblock(c.Ctx, c.SelfID, targetID, nowUnix); err != nil {
+	claimToken := fmt.Sprintf("unblock-%d-%d", nowUnix, p.claimSeq.Add(1))
+	if _, err := p.store.BeginPMUnblock(c.Ctx, c.SelfID, targetID, nowUnix, claimToken); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Peer %d is not locally blocked (or unblock is already in progress).", targetID))
 			return rErr
@@ -690,28 +692,41 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 	}
 	if err != nil {
 		safeErr := sanitizeTGError(err)
-		_ = p.store.SetPMTelegramBlockStatus(c.Ctx, c.SelfID, targetID, appstore.TGUnblockFailed, p.nowFn().Unix(), safeErr)
+		updated, _ := p.store.FailPMUnblock(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix(), safeErr)
 		if p.logger != nil {
-			p.logger.Warn("pmpermit telegram unblock peer resolve failed", zap.Int64("peer_id", targetID), zap.String("err_category", safeErr), zap.Error(err))
+			p.logger.Warn("pmpermit telegram unblock peer resolve failed", zap.Int64("peer_id", targetID), zap.String("err_category", safeErr), zap.Bool("state_updated", updated), zap.Error(err))
+		}
+		if !updated {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock attempt for peer %d was superseded by a newer operation.", targetID))
+			return rErr
 		}
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock failed for peer %d (%s); local suppression remains active.", targetID, safeErr))
 		return rErr
 	}
 	if err := p.blocker.UnblockUser(c.Ctx, inputPeer); err != nil && !isAlreadyUnblockedError(err) {
 		safeErr := sanitizeTGError(err)
-		_ = p.store.SetPMTelegramBlockStatus(c.Ctx, c.SelfID, targetID, appstore.TGUnblockFailed, p.nowFn().Unix(), safeErr)
+		updated, _ := p.store.FailPMUnblock(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix(), safeErr)
 		if p.logger != nil {
-			p.logger.Warn("pmpermit telegram unblock failed", zap.Int64("peer_id", targetID), zap.String("err_category", safeErr), zap.Error(err))
+			p.logger.Warn("pmpermit telegram unblock failed", zap.Int64("peer_id", targetID), zap.String("err_category", safeErr), zap.Bool("state_updated", updated), zap.Error(err))
+		}
+		if !updated {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock attempt for peer %d was superseded by a newer operation.", targetID))
+			return rErr
 		}
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock failed for peer %d (%s); local suppression remains active.", targetID, safeErr))
 		return rErr
 	}
-	if err := p.store.CompletePMUnblock(c.Ctx, c.SelfID, targetID, p.nowFn().Unix()); err != nil {
-		_ = p.store.MarkPMUnblockPersistFailed(c.Ctx, c.SelfID, targetID, p.nowFn().Unix())
+	completed, err := p.store.CompletePMUnblock(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix())
+	if err != nil {
+		_, _ = p.store.MarkPMUnblockPersistFailed(c.Ctx, c.SelfID, targetID, claimToken, p.nowFn().Unix())
 		if p.logger != nil {
 			p.logger.Warn("pmpermit telegram unblock succeeded but complete persist failed", zap.Int64("peer_id", targetID), zap.Error(err))
 		}
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock was sent for peer %d, but saving local reset failed; run .pmpermit unblock %d again to reconcile.", targetID, targetID))
+		return rErr
+	}
+	if !completed {
+		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock attempt for peer %d was superseded by a newer operation.", targetID))
 		return rErr
 	}
 	_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Unblocked peer %d on Telegram and reset local PM Permit status to pending.", targetID))
