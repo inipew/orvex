@@ -188,6 +188,18 @@ func Phase3() []sqlite.Migration {
 			Name:    "add_afk_notify_on_return",
 			SQL:     phase3AFKNotifySchemaSQL,
 		},
+		sqlite.Migration{
+			Version: 10,
+			Name:    "add_bot_sent_messages",
+			SQL: `CREATE TABLE IF NOT EXISTS bot_sent_messages (
+	owner_user_id INTEGER NOT NULL,
+	peer_kind     INTEGER NOT NULL,
+	peer_id       INTEGER NOT NULL,
+	msg_id        INTEGER NOT NULL,
+	sent_at       INTEGER NOT NULL,
+	PRIMARY KEY (owner_user_id, peer_kind, peer_id, msg_id)
+);`,
+		},
 	)
 	return migs
 }

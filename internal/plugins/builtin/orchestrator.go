@@ -14,6 +14,13 @@ import (
 	"github.com/inipew/orvex/internal/runtime"
 )
 
+// ProvenanceStore durably records and queries ORVEX-originated outgoing messages
+// so provenance survives process restarts and in-memory cache evictions.
+type ProvenanceStore interface {
+	RecordBotSentMessage(ctx context.Context, ownerUserID int64, peerKind int, peerID int64, msgID int, sentAt int64) error
+	IsBotSentMessage(ctx context.Context, ownerUserID int64, peerKind int, peerID int64, msgID int) (bool, error)
+}
+
 // ClassAOrchestratorConfig configures the single Class A update orchestrator
 // passed to runtime.DispatcherConfig.ClassAHandler.
 type ClassAOrchestratorConfig struct {
@@ -25,6 +32,7 @@ type ClassAOrchestratorConfig struct {
 	Logger      *zap.Logger
 	AFK         *AFKController
 	PMPermit    *PMPermitController
+	Provenance  ProvenanceStore
 	// ResolvePeer optionally resolves an InputPeerClass when Entities does not
 	// carry the peer's access_hash (e.g. from peerstore).
 	ResolvePeer func(ctx context.Context, w runtime.WorkItem) (tg.InputPeerClass, error)
@@ -89,7 +97,14 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 				IsOutgoing:   msg.Out,
 				RPCTimeout:   0,
 				TaskTracker:  cfg.TaskTracker,
-				OnSent:       botSent.Record,
+				OnSent: func(peer runtime.PeerKey, msgID int) {
+					botSent.Record(peer, msgID)
+					if cfg.Provenance != nil {
+						if err := cfg.Provenance.RecordBotSentMessage(context.Background(), cfg.SelfID, int(peer.Kind), peer.ID, msgID, time.Now().Unix()); err != nil && cfg.Logger != nil {
+							cfg.Logger.Warn("failed to durably record bot-sent provenance", zap.Error(err))
+						}
+					}
+				},
 			})
 			if err != nil {
 				return nil, err
@@ -99,7 +114,20 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 
 		if isOwner {
-			isBotSent := msg.Out && botSent.IsBotSent(w.Peer, msg.ID)
+			isBotSent := false
+			if msg.Out {
+				isBotSent = botSent.IsBotSent(w.Peer, msg.ID)
+				if !isBotSent && cfg.Provenance != nil {
+					durableHit, err := cfg.Provenance.IsBotSentMessage(ctx, cfg.SelfID, int(w.Peer.Kind), w.Peer.ID, msg.ID)
+					if err != nil {
+						return err
+					}
+					if durableHit {
+						isBotSent = true
+						botSent.Record(w.Peer, msg.ID)
+					}
+				}
+			}
 			if msg.Out && !isBotSent && cfg.PMPermit != nil {
 				if err := cfg.PMPermit.OnOutgoingPM(ctx, cfg.SelfID, w.Peer); err != nil {
 					return err

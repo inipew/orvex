@@ -1592,3 +1592,97 @@ func TestBotSentProvenanceUpdatesContainersAndEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestBotSentProvenanceSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 3003
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 3, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	mock1 := tgmock.NewRequire(t)
+	mock1.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 8001, Out: true})
+
+	handler1, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(mock1),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: env.store,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler(1): %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+	}
+
+	if err := handler1(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 1, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM: %v", err)
+	}
+
+	// Simulate process restart: new handler with empty in-memory botSentTracker, same durable store.
+	handler2, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(tgmock.NewRequire(t)),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: env.store,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler(2): %v", err)
+	}
+
+	if err := handler2(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  peer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 8001, Out: true, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "wait"},
+		},
+	}); err != nil {
+		t.Fatalf("replayed Out=true after restart: %v", err)
+	}
+
+	rec, ok, err := env.store.GetPMPeer(ctx, ownerID, peerID, 1001)
+	if err != nil || !ok || rec.Status != appstore.PMStatusPending {
+		t.Fatalf("peer after restart replay = (%+v, %v, %v), want pending", rec, ok, err)
+	}
+}
+
+func TestBotSentProvenanceConcurrentAccess(t *testing.T) {
+	tracker := newBotSentTracker(64)
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: 9999}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 200; i++ {
+			tracker.Record(peer, i)
+		}
+	}()
+
+	for i := 1; i <= 200; i++ {
+		_ = tracker.IsBotSent(peer, i)
+	}
+	<-done
+
+	if !tracker.IsBotSent(peer, 200) {
+		t.Fatalf("expected latest recorded message 200 to be present")
+	}
+}

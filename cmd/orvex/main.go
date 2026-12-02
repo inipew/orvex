@@ -22,8 +22,9 @@ import (
 )
 
 type phase3Plugins struct {
-	AFK      *builtin.AFKController
-	PMPermit *builtin.PMPermitController
+	AFK        *builtin.AFKController
+	PMPermit   *builtin.PMPermitController
+	Provenance builtin.ProvenanceStore
 }
 
 func registerPhase3BuiltinPlugins(
@@ -68,7 +69,7 @@ func registerPhase3BuiltinPlugins(
 			return phase3Plugins{}, err
 		}
 	}
-	return phase3Plugins{AFK: afkCtrl, PMPermit: pmCtrl}, nil
+	return phase3Plugins{AFK: afkCtrl, PMPermit: pmCtrl, Provenance: appStore}, nil
 }
 
 func runPhase3Foundation(ctx context.Context) error {

@@ -218,6 +218,7 @@ func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ 
 		Logger:      lc.logger,
 		AFK:         lc.p3.AFK,
 		PMPermit:    lc.p3.PMPermit,
+		Provenance:  lc.p3.Provenance,
 		ResolvePeer: resolvePeer,
 	})
 	if err != nil {
