@@ -814,6 +814,11 @@ func (s *SQLiteStore) ApprovePMPeerIfNotBlocked(ctx context.Context, ownerUserID
 // to unblock_pending while keeping local status = blocked and binding ownership
 // to claimToken. It rejects concurrent invocations unless the prior
 // unblock_pending state failed persistence or is stale.
+// BeginPMUnblock atomically claims the Telegram unblock operation. An active
+// block_pending claim cannot be superseded because contacts.block could complete
+// after contacts.unblock. A stale claim may be compensated by an explicit
+// unblock, but lease expiry does not prove Telegram discarded the old request;
+// the unblock is reconciliation of an uncertain remote side effect.
 func (s *SQLiteStore) BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (PMPeerState, error) {
 	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
 		return PMPeerState{}, fmt.Errorf("%w: invalid unblock claim parameters", ErrPMConfigInvalid)
@@ -826,11 +831,13 @@ func (s *SQLiteStore) BeginPMUnblock(ctx context.Context, ownerUserID, peerID, n
 		 SET telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ?
 		 WHERE owner_user_id = ? AND peer_id = ?
 		   AND (status = ? OR telegram_block_status IN (?, ?, ?, ?, ?))
-		   AND (telegram_block_status != ? OR telegram_block_error = 'complete_persist_failed' OR telegram_block_updated_at <= ?)`,
+		   AND (telegram_block_status != ? OR telegram_block_error = 'complete_persist_failed' OR telegram_block_updated_at <= ?)
+		   AND (telegram_block_status != ? OR telegram_block_error NOT LIKE 'inflight:%' OR telegram_block_updated_at <= ?)`,
 		string(TGUnblockPending), nowUnix, inflightMarker,
 		ownerUserID, peerID,
 		string(PMStatusBlocked), string(TGBlockBlocked), string(TGBlockPending), string(TGBlockFailed), string(TGUnblockFailed), string(TGUnblockPending),
 		string(TGUnblockPending), staleCutoff,
+		string(TGBlockPending), staleCutoff,
 	)
 	if err != nil {
 		return PMPeerState{}, fmt.Errorf("appstore: begin pmpermit unblock: %w", err)
