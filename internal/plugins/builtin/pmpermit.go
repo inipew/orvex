@@ -21,9 +21,12 @@ const defaultPMWarningMessage = "This account uses PM Permit. Please wait for ap
 // plugin (implemented by appstore.SQLiteStore).
 type PMPermitStore interface {
 	SetPMConfig(ctx context.Context, ownerUserID int64, enabled bool, maxWarns int, message string, nowUnix int64) error
+	SetPMAutoApprove(ctx context.Context, ownerUserID int64, autoApprove bool, nowUnix int64) error
 	GetPMConfig(ctx context.Context, ownerUserID int64) (appstore.PMConfig, bool, error)
 	GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUnix int64) (appstore.PMPeerState, bool, error)
 	SetPMPeerStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.PMPeerStatus, nowUnix int64, ttl time.Duration) error
+	ResetPMPeer(ctx context.Context, ownerUserID, peerID, nowUnix int64, ttl time.Duration) (bool, error)
+	ListPMPeers(ctx context.Context, ownerUserID, nowUnix int64, limit int) ([]appstore.PMPeerState, error)
 	DeletePMPeer(ctx context.Context, ownerUserID, peerID int64) error
 	RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, msgID, maxWarns int, nowUnix int64, ttl time.Duration) (appstore.PMPeerState, bool, error)
 	MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error
@@ -71,8 +74,8 @@ func NewPMPermitPlugin(
 			{
 				Name:        "pmpermit",
 				Aliases:     []string{"a", "da", "block"},
-				Description: "Manage PM Permit policy and peer approval/block state",
-				Usage:       "pmpermit <on|off|approve|disapprove|block|status> [user_id] | a|da|block [user_id]",
+				Description: "Manage PM Permit policy and local peer suppression (private chats only)",
+				Usage:       "pmpermit <on|off|autoapprove on|off|approve|disapprove|reset|block|list|status> [user_id] | a|da|block [user_id]",
 				Policy: runtime.CommandPolicy{
 					Name:          "pmpermit",
 					AllowedScopes: runtime.ScopeAll,
@@ -130,7 +133,32 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("PM Permit %s (max warns: %d).", stateWord, maxWarns))
 		return rErr
 
-	case "approve", "disapprove", "block":
+	case "autoapprove":
+		if len(restArgs) == 0 {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: pmpermit autoapprove <on|off>")
+			return rErr
+		}
+		var autoApprove bool
+		switch strings.ToLower(strings.TrimSpace(restArgs[0])) {
+		case "on":
+			autoApprove = true
+		case "off":
+			autoApprove = false
+		default:
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: pmpermit autoapprove <on|off>")
+			return rErr
+		}
+		if err := p.store.SetPMAutoApprove(c.Ctx, c.SelfID, autoApprove, nowUnix); err != nil {
+			return p.replyStoreError(c, "set pmpermit autoapprove", err)
+		}
+		stateWord := "disabled"
+		if autoApprove {
+			stateWord = "enabled"
+		}
+		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("PM Permit auto-approve %s.", stateWord))
+		return rErr
+
+	case "approve", "disapprove", "block", "reset":
 		targetID, errMsg := resolveTargetPeerID(c, restArgs)
 		if errMsg != "" {
 			_, rErr := c.Responder.EditOrReply(c.Ctx, errMsg)
@@ -151,11 +179,39 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 			return rErr
 		case "block":
 			if err := p.store.SetPMPeerStatus(c.Ctx, c.SelfID, targetID, appstore.PMStatusBlocked, nowUnix, 0); err != nil {
-				return p.replyStoreError(c, "block peer", err)
+				return p.replyStoreError(c, "suppress peer", err)
 			}
-			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Locally suppressed PM peer: %d", targetID))
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Locally suppressed PM peer: %d (local suppression only; does not block on Telegram).", targetID))
+			return rErr
+		case "reset":
+			found, err := p.store.ResetPMPeer(c.Ctx, c.SelfID, targetID, nowUnix, appstore.DefaultPMPeerTTL)
+			if err != nil {
+				return p.replyStoreError(c, "reset peer", err)
+			}
+			if !found {
+				_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("No active PM peer state found for %d.", targetID))
+				return rErr
+			}
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Reset PM peer %d to pending.", targetID))
 			return rErr
 		}
+
+	case "list":
+		peers, err := p.store.ListPMPeers(c.Ctx, c.SelfID, nowUnix, appstore.MaxPMPeerListLimit)
+		if err != nil {
+			return p.replyStoreError(c, "list pmpermit peers", err)
+		}
+		if len(peers) == 0 {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "No tracked PM peers.")
+			return rErr
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Tracked PM peers (%d, max %d):", len(peers), appstore.MaxPMPeerListLimit)
+		for _, peer := range peers {
+			fmt.Fprintf(&b, "\n- %d: %s (warns=%d)", peer.PeerID, formatPMStatus(peer.Status), peer.WarnCount)
+		}
+		_, rErr := c.Responder.EditOrReply(c.Ctx, truncateHelpOutput(b.String()))
+		return rErr
 
 	case "status":
 		cfg, found, err := p.store.GetPMConfig(c.Ctx, c.SelfID)
@@ -164,7 +220,7 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 		}
 		enabled := found && cfg.Enabled
 		var b strings.Builder
-		fmt.Fprintf(&b, "PM Permit: enabled=%t, max_warns=%d", enabled, cfg.MaxWarns)
+		fmt.Fprintf(&b, "PM Permit: enabled=%t, autoapprove=%t, max_warns=%d", enabled, cfg.AutoApprove, cfg.MaxWarns)
 		if targetID, _ := resolveTargetPeerID(c, restArgs); targetID > 0 {
 			st, peerFound, pErr := p.store.GetPMPeer(c.Ctx, c.SelfID, targetID, nowUnix)
 			if pErr != nil {
@@ -173,14 +229,14 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 			if !peerFound {
 				fmt.Fprintf(&b, "\nPeer %d: unapproved", targetID)
 			} else {
-				fmt.Fprintf(&b, "\nPeer %d: %s (warns=%d)", targetID, st.Status, st.WarnCount)
+				fmt.Fprintf(&b, "\nPeer %d: %s (warns=%d)", targetID, formatPMStatus(st.Status), st.WarnCount)
 			}
 		}
 		_, rErr := c.Responder.EditOrReply(c.Ctx, truncateHelpOutput(b.String()))
 		return rErr
 	}
 
-	_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: pmpermit <on|off|approve|disapprove|block|status> [user_id]")
+	_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: pmpermit <on|off|autoapprove on|off|approve|disapprove|reset|block|list|status> [user_id]")
 	return rErr
 }
 
@@ -221,7 +277,7 @@ func (p *PMPermitController) CheckIncomingPM(
 	peer runtime.PeerKey,
 	getResponder func() (runtime.Responder, error),
 ) (bool, error) {
-	if p == nil || selfID <= 0 || peer.Kind != runtime.PeerUser || senderID <= 0 || senderID == selfID || isBot {
+	if p == nil || selfID <= 0 || peer.Kind != runtime.PeerUser || peer.ID <= 0 || peer.ID == selfID || senderID <= 0 || senderID == selfID || isBot {
 		return true, nil
 	}
 	res, ok := p.reg.LookupCommand("pmpermit")
@@ -294,6 +350,63 @@ func (p *PMPermitController) CheckIncomingPM(
 		}
 		return false, nil
 	}
+}
+
+// OnOutgoingPM auto-approves a non-self PeerUser destination when the owner
+// sends a new outgoing private message and both PMPermit and autoapprove are
+// enabled. Persist-first and idempotent on update replay.
+func (p *PMPermitController) OnOutgoingPM(ctx context.Context, selfID int64, peer runtime.PeerKey) error {
+	if p == nil || selfID <= 0 || peer.Kind != runtime.PeerUser || peer.ID <= 0 || peer.ID == selfID {
+		return nil
+	}
+	res, ok := p.reg.LookupCommand("pmpermit")
+	if !ok || !res.Enabled {
+		return nil
+	}
+
+	cfg, found, err := p.store.GetPMConfig(ctx, selfID)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("pmpermit auto-approve config load failed", zap.Error(err))
+		}
+		return err
+	}
+	if !found || !cfg.Enabled || !cfg.AutoApprove {
+		return nil
+	}
+
+	nowUnix := p.nowFn().Unix()
+	cur, peerFound, err := p.store.GetPMPeer(ctx, selfID, peer.ID, nowUnix)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("pmpermit auto-approve peer lookup failed", zap.Error(err))
+		}
+		return err
+	}
+	if peerFound && cur.Status == appstore.PMStatusApproved {
+		return nil
+	}
+
+	if err := p.store.SetPMPeerStatus(ctx, selfID, peer.ID, appstore.PMStatusApproved, nowUnix, appstore.DefaultPMPeerTTL); err != nil {
+		if errors.Is(err, appstore.ErrPMPeerLimitExceeded) {
+			if p.logger != nil {
+				p.logger.Warn("pmpermit auto-approve skipped: peer limit reached", zap.Int64("peer_id", peer.ID))
+			}
+			return nil
+		}
+		if p.logger != nil {
+			p.logger.Warn("pmpermit auto-approve persist failed", zap.Error(err))
+		}
+		return err
+	}
+	return nil
+}
+
+func formatPMStatus(st appstore.PMPeerStatus) string {
+	if st == appstore.PMStatusBlocked {
+		return "suppressed"
+	}
+	return string(st)
 }
 
 func resolvePMSubcommand(cmdSpell string, args []string) (string, []string) {

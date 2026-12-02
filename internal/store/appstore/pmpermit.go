@@ -50,8 +50,12 @@ type PMConfig struct {
 	Enabled     bool
 	MaxWarns    int
 	Message     string
+	AutoApprove bool
 	UpdatedAt   int64
 }
+
+// MaxPMPeerListLimit caps the number of rows returned by ListPMPeers per call.
+const MaxPMPeerListLimit = 50
 
 // PMPeerState holds the durable per-peer PM Permit tracking state.
 type PMPeerState struct {
@@ -134,12 +138,13 @@ func (s *SQLiteStore) GetPMConfig(ctx context.Context, ownerUserID int64) (PMCon
 
 	var out PMConfig
 	var enabledInt int
+	var autoApproveInt int
 	err := s.pools.Reader.QueryRowContext(ctx,
-		`SELECT owner_user_id, enabled, max_warns, message, updated_at FROM pmpermit_config WHERE owner_user_id = ?`,
+		`SELECT owner_user_id, enabled, max_warns, message, autoapprove, updated_at FROM pmpermit_config WHERE owner_user_id = ?`,
 		ownerUserID,
-	).Scan(&out.OwnerUserID, &enabledInt, &out.MaxWarns, &out.Message, &out.UpdatedAt)
+	).Scan(&out.OwnerUserID, &enabledInt, &out.MaxWarns, &out.Message, &autoApproveInt, &out.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return PMConfig{OwnerUserID: ownerUserID, MaxWarns: DefaultPMMaxWarns}, false, nil
+		return PMConfig{OwnerUserID: ownerUserID, MaxWarns: DefaultPMMaxWarns, AutoApprove: true}, false, nil
 	}
 	if err != nil {
 		return PMConfig{}, false, fmt.Errorf("appstore: get pmpermit config: %w", err)
@@ -148,7 +153,34 @@ func (s *SQLiteStore) GetPMConfig(ctx context.Context, ownerUserID int64) (PMCon
 		return PMConfig{}, false, ErrPMConfigInvalid
 	}
 	out.Enabled = enabledInt == 1
+	out.AutoApprove = autoApproveInt == 1
 	return out, true, nil
+}
+
+// SetPMAutoApprove persists the auto-approve setting for outgoing owner PMs,
+// preserving existing enabled/max_warns/message or initializing defaults.
+func (s *SQLiteStore) SetPMAutoApprove(ctx context.Context, ownerUserID int64, autoApprove bool, nowUnix int64) error {
+	if ctx == nil {
+		return errors.New("appstore: ctx must not be nil")
+	}
+	if ownerUserID <= 0 {
+		return errors.New("appstore: ownerUserID must be > 0")
+	}
+	val := 0
+	if autoApprove {
+		val = 1
+	}
+	if _, err := s.pools.Writer.ExecContext(ctx,
+		`INSERT INTO pmpermit_config (owner_user_id, enabled, max_warns, message, autoapprove, updated_at)
+		 VALUES (?, 0, ?, '', ?, ?)
+		 ON CONFLICT(owner_user_id) DO UPDATE SET
+			autoapprove = excluded.autoapprove,
+			updated_at  = excluded.updated_at`,
+		ownerUserID, DefaultPMMaxWarns, val, nowUnix,
+	); err != nil {
+		return fmt.Errorf("appstore: set pmpermit autoapprove: %w", err)
+	}
+	return nil
 }
 
 // GetPMPeer returns the tracking state for (ownerUserID, peerID). Expired
@@ -450,4 +482,122 @@ func (s *SQLiteStore) MarkPMWarningSent(ctx context.Context, ownerUserID, peerID
 		return fmt.Errorf("appstore: mark pmpermit warning sent: %w", err)
 	}
 	return nil
+}
+
+// ResetPMPeer resets an existing active PM Permit peer deterministically back
+// to pending with zeroed warning counters and refreshed TTL. Unknown or
+// already-expired peers are a harmless no-op returning found=false.
+func (s *SQLiteStore) ResetPMPeer(ctx context.Context, ownerUserID, peerID, nowUnix int64, ttl time.Duration) (bool, error) {
+	if ctx == nil {
+		return false, errors.New("appstore: ctx must not be nil")
+	}
+	if ownerUserID <= 0 || peerID <= 0 {
+		return false, errors.New("appstore: ownerUserID and peerID must be > 0")
+	}
+	if ttl <= 0 {
+		ttl = DefaultPMPeerTTL
+	}
+	expiresAt := nowUnix + int64(ttl.Seconds())
+	if expiresAt <= 0 {
+		return false, fmt.Errorf("%w: invalid expiry timestamp", ErrPMConfigInvalid)
+	}
+
+	tx, err := s.pools.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("appstore: begin reset pmpermit peer tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var statusStr string
+	var warnCount int
+	var curExpires int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT status, warn_count, expires_at FROM pmpermit_peers WHERE owner_user_id = ? AND peer_id = ?`,
+		ownerUserID, peerID,
+	).Scan(&statusStr, &warnCount, &curExpires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("appstore: query reset pmpermit peer: %w", err)
+	}
+	st := PMPeerStatus(statusStr)
+	if !isValidPMRecord(st, warnCount, curExpires) {
+		return false, ErrPMCorruptRecord
+	}
+	if isExpiredPMPeer(st, curExpires, nowUnix) {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM pmpermit_peers WHERE owner_user_id = ? AND peer_id = ?`,
+			ownerUserID, peerID,
+		); err != nil {
+			return false, fmt.Errorf("appstore: delete expired pmpermit peer on reset: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("appstore: commit reset expired pmpermit peer: %w", err)
+		}
+		return false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE pmpermit_peers
+		 SET status = ?, warn_count = 0, last_warn_at = 0, last_warn_msg_id = 0, last_warn_sent = 0, expires_at = ?, updated_at = ?
+		 WHERE owner_user_id = ? AND peer_id = ?`,
+		string(PMStatusPending), expiresAt, nowUnix, ownerUserID, peerID,
+	); err != nil {
+		return false, fmt.Errorf("appstore: update reset pmpermit peer: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("appstore: commit reset pmpermit peer tx: %w", err)
+	}
+	return true, nil
+}
+
+// ListPMPeers returns up to limit (clamped to MaxPMPeerListLimit = 50) active
+// PMPermit peer records for ownerUserID, ordered deterministically.
+func (s *SQLiteStore) ListPMPeers(ctx context.Context, ownerUserID, nowUnix int64, limit int) ([]PMPeerState, error) {
+	if ctx == nil {
+		return nil, errors.New("appstore: ctx must not be nil")
+	}
+	if ownerUserID <= 0 {
+		return nil, errors.New("appstore: ownerUserID must be > 0")
+	}
+	if limit <= 0 || limit > MaxPMPeerListLimit {
+		limit = MaxPMPeerListLimit
+	}
+
+	rows, err := s.pools.Reader.QueryContext(ctx,
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at
+		 FROM pmpermit_peers
+		 WHERE owner_user_id = ? AND (status = ? OR (expires_at > 0 AND expires_at > ?))
+		 ORDER BY updated_at DESC, peer_id ASC
+		 LIMIT ?`,
+		ownerUserID, string(PMStatusBlocked), nowUnix, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("appstore: list pmpermit peers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []PMPeerState
+	for rows.Next() {
+		var item PMPeerState
+		var statusStr string
+		var lastWarnSentInt int
+		if err := rows.Scan(
+			&item.OwnerUserID, &item.PeerID, &statusStr, &item.WarnCount,
+			&item.LastWarnAt, &item.LastWarnMsgID, &lastWarnSentInt, &item.ExpiresAt, &item.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("appstore: scan pmpermit peer: %w", err)
+		}
+		item.Status = PMPeerStatus(statusStr)
+		item.LastWarnSent = lastWarnSentInt == 1
+		if !isValidPMRecord(item.Status, item.WarnCount, item.ExpiresAt) {
+			return nil, ErrPMCorruptRecord
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("appstore: iterate pmpermit peers: %w", err)
+	}
+	return out, nil
 }

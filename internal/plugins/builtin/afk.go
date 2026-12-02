@@ -29,6 +29,8 @@ const (
 type AFKStore interface {
 	SetAFK(ctx context.Context, ownerUserID int64, reason string, nowUnix int64) (appstore.AFKState, error)
 	GetAFK(ctx context.Context, ownerUserID int64) (appstore.AFKState, error)
+	SetAFKNotify(ctx context.Context, ownerUserID int64, notify bool, nowUnix int64) error
+	ClearAFKWithNotify(ctx context.Context, ownerUserID int64, nowUnix int64) (cleared bool, notify bool, err error)
 	ClearAFKIfEnabled(ctx context.Context, ownerUserID int64, nowUnix int64) (bool, error)
 }
 
@@ -86,8 +88,8 @@ func NewAFKPlugin(reg *plugins.Registry, store AFKStore, logger *zap.Logger) (pl
 		Commands: []plugins.CommandDef{
 			{
 				Name:        "afk",
-				Description: "Enable/update AFK with optional reason or disable AFK",
-				Usage:       "afk [--off|-o] [reason...]",
+				Description: "Enable/update AFK with optional reason, configure return notify, or disable AFK",
+				Usage:       "afk [--off|-o] [notify <on|off>] [reason...]",
 				Flags: []runtime.FlagSpec{
 					{Name: "off", Short: "o", Kind: runtime.FlagBool},
 				},
@@ -131,6 +133,36 @@ func (a *AFKController) handleCommand(c *runtime.CommandContext) error {
 		return rErr
 	}
 
+	if len(c.Args) > 0 && strings.EqualFold(strings.TrimSpace(c.Args[0]), "notify") {
+		if len(c.Args) != 2 {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: afk notify <on|off>")
+			return rErr
+		}
+		var notify bool
+		switch strings.ToLower(strings.TrimSpace(c.Args[1])) {
+		case "on":
+			notify = true
+		case "off":
+			notify = false
+		default:
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: afk notify <on|off>")
+			return rErr
+		}
+		if err := a.store.SetAFKNotify(c.Ctx, c.SelfID, notify, nowUnix); err != nil {
+			if a.logger != nil {
+				a.logger.Warn("failed to update afk notify", zap.Error(err))
+			}
+			_, rErr := c.Responder.EditOrReply(c.Ctx, "Failed to update AFK notification setting.")
+			return rErr
+		}
+		stateWord := "disabled"
+		if notify {
+			stateWord = "enabled"
+		}
+		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("AFK return notification %s.", stateWord))
+		return rErr
+	}
+
 	reason := strings.TrimSpace(strings.Join(c.Args, " "))
 	if len(reason) > appstore.MaxAFKReasonBytes {
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("AFK reason too long (max %d bytes).", appstore.MaxAFKReasonBytes))
@@ -156,24 +188,50 @@ func (a *AFKController) handleCommand(c *runtime.CommandContext) error {
 }
 
 // OnOwnerActivity clears AFK if currently enabled when the owner sends a
-// non-afk message.
-func (a *AFKController) OnOwnerActivity(ctx context.Context, selfID int64) {
+// non-afk message. It returns whether this exact call performed the active ->
+// inactive transition and whether return notification is enabled.
+func (a *AFKController) OnOwnerActivity(ctx context.Context, selfID int64) (cleared bool, notify bool) {
 	if a == nil || selfID <= 0 {
-		return
+		return false, false
 	}
 	res, ok := a.reg.LookupCommand("afk")
 	if !ok || !res.Enabled {
-		return
+		return false, false
 	}
-	cleared, err := a.store.ClearAFKIfEnabled(ctx, selfID, a.nowFn().Unix())
+	cleared, notify, err := a.store.ClearAFKWithNotify(ctx, selfID, a.nowFn().Unix())
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("failed to auto-clear afk", zap.Error(err))
 		}
-		return
+		return false, false
 	}
 	if cleared {
 		a.resetCooldowns()
+	}
+	return cleared, notify
+}
+
+// SendReturnNotification makes at most one best-effort return notification
+// attempt in PeerUser or PeerChat after AFK transitions active -> inactive.
+// Channel posts never emit notifications, failures are logged without retry,
+// and AFK is never restored on failure.
+func (a *AFKController) SendReturnNotification(
+	ctx context.Context,
+	peer runtime.PeerKey,
+	getResponder func() (runtime.Responder, error),
+) {
+	if a == nil || (peer.Kind != runtime.PeerUser && peer.Kind != runtime.PeerChat) || getResponder == nil {
+		return
+	}
+	resp, err := getResponder()
+	if err != nil || resp == nil {
+		if a.logger != nil && err != nil {
+			a.logger.Warn("afk return notification responder failed", zap.Error(err))
+		}
+		return
+	}
+	if _, err := resp.Reply(ctx, "AFK disabled (returned)."); err != nil && a.logger != nil {
+		a.logger.Warn("afk return notification send failed", zap.Error(err))
 	}
 }
 

@@ -881,3 +881,252 @@ func TestOrchestratorSupergroupChannelMessageAndAFK(t *testing.T) {
 		t.Fatalf("RPC calls = %d, want 3", calls)
 	}
 }
+
+func TestPMPermitAutoApproveResetListAndSuppressionUX(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerA int64 = 201
+	const peerB int64 = 202
+
+	mock := tgmock.NewRequire(t)
+	// Expect edits for: .pmpermit on, .pmpermit status, .pmpermit list, .pmpermit reset, .pmpermit autoapprove off,
+	// plus 1 reply for peerB warning when autoapprove is off.
+	var rpcCalls int
+	for i := 0; i < 6; i++ {
+		mock.ExpectFunc(func(bin.Encoder) { rpcCalls++ }).ThenResult(&tg.Updates{})
+	}
+	api := tg.NewClient(mock)
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      api,
+		AFK:      env.afk,
+		PMPermit: env.pmpermit,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	execOwnerCmd := func(peer runtime.PeerKey, msgID int, text string) {
+		t.Helper()
+		if err := handler(ctx, runtime.WorkItem{
+			Class: runtime.ClassA,
+			Peer:  peer,
+			Entities: runtime.EntityContext{
+				Users: []tg.UserClass{&tg.User{ID: peer.ID, AccessHash: 111}},
+			},
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{
+					ID:      msgID,
+					Out:     true,
+					PeerID:  &tg.PeerUser{UserID: peer.ID},
+					FromID:  &tg.PeerUser{UserID: ownerID},
+					Message: text,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("execOwnerCmd(%q): %v", text, err)
+		}
+	}
+
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	peerAKey := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerA}
+	peerBKey := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerB}
+
+	// 1. Enable PMPermit (autoapprove=on by default).
+	execOwnerCmd(ownerPeer, 1, ".pmpermit on")
+
+	// 2. Suppress peerA locally first, then owner sends an outgoing PM to peerA -> auto-approves & clears suppression.
+	if err := env.store.SetPMPeerStatus(ctx, ownerID, peerA, appstore.PMStatusBlocked, 1000, 0); err != nil {
+		t.Fatalf("SetPMPeerStatus(blocked): %v", err)
+	}
+	execOwnerCmd(peerAKey, 2, "hey peerA")
+
+	stA, found, err := env.store.GetPMPeer(ctx, ownerID, peerA, 1001)
+	if err != nil || !found || stA.Status != appstore.PMStatusApproved || stA.WarnCount != 0 {
+		t.Fatalf("peerA after outgoing owner PM = (%+v, %v, %v), want approved warns=0", stA, found, err)
+	}
+	// Replay outgoing update is idempotent.
+	execOwnerCmd(peerAKey, 2, "hey peerA")
+
+	// Incoming PM from peerA now proceeds without warning.
+	allowed, err := env.pmpermit.CheckIncomingPM(ctx, ownerID, peerA, 3, false, peerAKey, func() (runtime.Responder, error) {
+		t.Fatal("approved peer must not trigger responder")
+		return nil, nil
+	})
+	if err != nil || !allowed {
+		t.Fatalf("CheckIncomingPM(peerA) = (%v, %v), want (true, nil)", allowed, err)
+	}
+
+	// 3. Non-private peers and self-chat must never auto-approve.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  runtime.PeerKey{Kind: runtime.PeerChat, ID: 888},
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 4, Out: true, PeerID: &tg.PeerChat{ChatID: 888}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "hi group"},
+		},
+	}); err != nil {
+		t.Fatalf("group outgoing: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  runtime.PeerKey{Kind: runtime.PeerChannel, ID: 889},
+		Update: &tg.UpdateNewChannelMessage{
+			Message: &tg.Message{ID: 5, Out: true, PeerID: &tg.PeerChannel{ChannelID: 889}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "hi channel"},
+		},
+	}); err != nil {
+		t.Fatalf("channel outgoing: %v", err)
+	}
+	execOwnerCmd(ownerPeer, 6, "note to self")
+	if _, foundSelf, err := env.store.GetPMPeer(ctx, ownerID, ownerID, 1002); err == nil && foundSelf {
+		t.Fatal("self-chat must not create pmpermit peer row")
+	}
+	if _, foundGroup, err := env.store.GetPMPeer(ctx, ownerID, 888, 1002); err == nil && foundGroup {
+		t.Fatal("PeerChat must not create pmpermit peer row")
+	}
+
+	// 4. Status, list, reset, and suppressed UX wording.
+	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("pmpermit block %d", peerB)); err != nil || !strings.Contains(out, "local suppression") {
+		t.Fatalf("block output = (%q, %v), want local suppression wording", out, err)
+	}
+	execOwnerCmd(ownerPeer, 7, fmt.Sprintf(".pmpermit status %d", peerB))
+	execOwnerCmd(ownerPeer, 8, ".pmpermit list")
+	execOwnerCmd(ownerPeer, 9, fmt.Sprintf(".pmpermit reset %d", peerB))
+
+	stB, foundB, err := env.store.GetPMPeer(ctx, ownerID, peerB, 1003)
+	if err != nil || !foundB || stB.Status != appstore.PMStatusPending || stB.WarnCount != 0 {
+		t.Fatalf("peerB after reset = (%+v, %v, %v), want pending warns=0", stB, foundB, err)
+	}
+
+	// 5. Disable autoapprove: outgoing PM to peerB does NOT approve peerB; incoming PM triggers warning.
+	execOwnerCmd(ownerPeer, 10, ".pmpermit autoapprove off")
+	execOwnerCmd(peerBKey, 11, "outgoing while autoapprove off")
+	stB, foundB, err = env.store.GetPMPeer(ctx, ownerID, peerB, 1004)
+	if err != nil || !foundB || stB.Status != appstore.PMStatusPending {
+		t.Fatalf("peerB while autoapprove off = (%+v, %v, %v), want still pending", stB, foundB, err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  peerBKey,
+		Entities: runtime.EntityContext{
+			Users: []tg.UserClass{&tg.User{ID: peerB, AccessHash: 222}},
+		},
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 12, Out: false, PeerID: &tg.PeerUser{UserID: peerB}, FromID: &tg.PeerUser{UserID: peerB}, Message: "ping"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming peerB: %v", err)
+	}
+
+	if rpcCalls != 6 {
+		t.Fatalf("rpcCalls = %d, want 6", rpcCalls)
+	}
+}
+
+func TestAFKNotifyOnReturnAndSilentAutoClear(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+
+	mock := tgmock.NewRequire(t)
+	var rpcCalls int
+	// Expect: .afk, .afk notify on, .afk (2nd time), and 1 return notification in PeerUser.
+	for i := 0; i < 4; i++ {
+		mock.ExpectFunc(func(bin.Encoder) { rpcCalls++ }).ThenResult(&tg.Updates{})
+	}
+	api := tg.NewClient(mock)
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      api,
+		AFK:      env.afk,
+		PMPermit: env.pmpermit,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	pmPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: 555}
+	channelPeer := runtime.PeerKey{Kind: runtime.PeerChannel, ID: 777}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{&tg.User{ID: 555, AccessHash: 333}},
+		Chats: []tg.ChatClass{&tg.Channel{ID: 777, AccessHash: 444, Megagroup: true}},
+	}
+
+	// 1. Default notify is off: outgoing message clears AFK silently.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA, Peer: pmPeer, Entities: entities,
+		Update: &tg.UpdateNewMessage{Message: &tg.Message{ID: 1, Out: true, PeerID: &tg.PeerUser{UserID: 555}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".afk brb"}},
+	}); err != nil {
+		t.Fatalf(".afk brb: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA, Peer: pmPeer, Entities: entities,
+		Update: &tg.UpdateNewMessage{Message: &tg.Message{ID: 2, Out: true, PeerID: &tg.PeerUser{UserID: 555}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "back silently"}},
+	}); err != nil {
+		t.Fatalf("silent return: %v", err)
+	}
+
+	// 2. Enable notify on: PeerChannel clears silently (no notify); PeerUser emits exactly 1 notify per transition.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA, Peer: pmPeer, Entities: entities,
+		Update: &tg.UpdateNewMessage{Message: &tg.Message{ID: 3, Out: true, PeerID: &tg.PeerUser{UserID: 555}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".afk notify on"}},
+	}); err != nil {
+		t.Fatalf(".afk notify on: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA, Peer: pmPeer, Entities: entities,
+		Update: &tg.UpdateNewMessage{Message: &tg.Message{ID: 4, Out: true, PeerID: &tg.PeerUser{UserID: 555}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".afk lunch"}},
+	}); err != nil {
+		t.Fatalf(".afk lunch: %v", err)
+	}
+	// Outgoing message in PeerUser clears AFK and emits 1 notification; replay must NOT emit a second one.
+	for i := 0; i < 2; i++ {
+		if err := handler(ctx, runtime.WorkItem{
+			Class: runtime.ClassA, Peer: pmPeer, Entities: entities,
+			Update: &tg.UpdateNewMessage{Message: &tg.Message{ID: 5, Out: true, PeerID: &tg.PeerUser{UserID: 555}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "back with notify"}},
+		}); err != nil {
+			t.Fatalf("return with notify #%d: %v", i, err)
+		}
+	}
+
+	// 3. Channel outgoing post clears AFK without sending any notification.
+	if _, err := env.store.SetAFK(ctx, ownerID, "away again", 2000); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA, Peer: channelPeer, Entities: entities,
+		Update: &tg.UpdateNewChannelMessage{Message: &tg.Message{ID: 6, Out: true, PeerID: &tg.PeerChannel{ChannelID: 777}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "channel post"}},
+	}); err != nil {
+		t.Fatalf("channel clear: %v", err)
+	}
+	st, err := env.store.GetAFK(ctx, ownerID)
+	if err != nil || st.Enabled {
+		t.Fatalf("expected AFK disabled after channel post, got %+v (err=%v)", st, err)
+	}
+
+	if rpcCalls != 4 {
+		t.Fatalf("rpcCalls = %d, want 4", rpcCalls)
+	}
+
+	// 4. Failed SendReturnNotification never restores AFK.
+	if _, err := env.store.SetAFK(ctx, ownerID, "away3", 2001); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+	cleared, notify := env.afk.OnOwnerActivity(ctx, ownerID)
+	if !cleared || !notify {
+		t.Fatalf("OnOwnerActivity = (%v, %v), want (true, true)", cleared, notify)
+	}
+	env.afk.SendReturnNotification(ctx, pmPeer, func() (runtime.Responder, error) {
+		return &failingReplyResponder{failNext: true}, nil
+	})
+	st, err = env.store.GetAFK(ctx, ownerID)
+	if err != nil || st.Enabled {
+		t.Fatalf("failed SendReturnNotification must not restore AFK, got %+v (err=%v)", st, err)
+	}
+}

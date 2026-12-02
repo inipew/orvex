@@ -95,11 +95,19 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 
 		if isOwner {
+			if msg.Out && cfg.PMPermit != nil {
+				if err := cfg.PMPermit.OnOutgoingPM(ctx, cfg.SelfID, w.Peer); err != nil {
+					return err
+				}
+			}
 			if cfg.AFK != nil {
 				cfg.AFK.RecordOwnerMessage(w.Peer, msg.ID)
-				// Clear AFK on any owner activity except the .afk command itself.
-				if cmdName != "afk" {
-					cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+				// Clear AFK on any outgoing owner activity except the .afk command itself.
+				if msg.Out && cmdName != "afk" {
+					cleared, notify := cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+					if cleared && notify {
+						cfg.AFK.SendReturnNotification(ctx, w.Peer, getResponder)
+					}
 				}
 			}
 		} else {

@@ -400,3 +400,85 @@ func TestAppStoreNotesCRUDLimitsAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestAppStorePMAutoApproveResetListAndAFKNotify(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openPhase3AppStore(t)
+	const ownerID int64 = 404
+
+	// 1. Default AutoApprove=true even before config row exists, and preserved across SetPMConfig.
+	cfg, found, err := store.GetPMConfig(ctx, ownerID)
+	if err != nil || found || !cfg.AutoApprove {
+		t.Fatalf("default GetPMConfig = (%+v, %v, %v), want AutoApprove=true", cfg, found, err)
+	}
+	if err := store.SetPMAutoApprove(ctx, ownerID, false, 100); err != nil {
+		t.Fatalf("SetPMAutoApprove(false): %v", err)
+	}
+	if err := store.SetPMConfig(ctx, ownerID, true, 3, "hi", 101); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+	cfg, found, err = store.GetPMConfig(ctx, ownerID)
+	if err != nil || !found || !cfg.Enabled || cfg.AutoApprove {
+		t.Fatalf("GetPMConfig after SetPMConfig = (%+v, %v, %v), want Enabled=true AutoApprove=false", cfg, found, err)
+	}
+
+	// 2. ResetPMPeer resets suppressed/approved peer to pending and returns false for unknown/expired.
+	if err := store.SetPMPeerStatus(ctx, ownerID, 1001, PMStatusBlocked, 200, 0); err != nil {
+		t.Fatalf("SetPMPeerStatus(blocked): %v", err)
+	}
+	resetFound, err := store.ResetPMPeer(ctx, ownerID, 1001, 205, time.Hour)
+	if err != nil || !resetFound {
+		t.Fatalf("ResetPMPeer(1001) = (%v, %v), want (true, nil)", resetFound, err)
+	}
+	st, ok, err := store.GetPMPeer(ctx, ownerID, 1001, 206)
+	if err != nil || !ok || st.Status != PMStatusPending || st.WarnCount != 0 || st.LastWarnSent {
+		t.Fatalf("peer 1001 after reset = (%+v, %v, %v), want pending warns=0", st, ok, err)
+	}
+	unknownFound, err := store.ResetPMPeer(ctx, ownerID, 9999, 206, time.Hour)
+	if err != nil || unknownFound {
+		t.Fatalf("ResetPMPeer(unknown) = (%v, %v), want (false, nil)", unknownFound, err)
+	}
+
+	// 3. ListPMPeers is bounded to MaxPMPeerListLimit (50) and excludes expired pending/approved.
+	if err := store.SetPMPeerStatus(ctx, ownerID, 2000, PMStatusApproved, 100, time.Second); err != nil {
+		t.Fatalf("SetPMPeerStatus(short ttl): %v", err)
+	}
+	for i := 0; i < 60; i++ {
+		if err := store.SetPMPeerStatus(ctx, ownerID, int64(3000+i), PMStatusApproved, int64(300+i), time.Hour); err != nil {
+			t.Fatalf("SetPMPeerStatus(%d): %v", i, err)
+		}
+	}
+	list, err := store.ListPMPeers(ctx, ownerID, 360, 100)
+	if err != nil || len(list) != MaxPMPeerListLimit {
+		t.Fatalf("ListPMPeers len = (%d, %v), want (%d, nil)", len(list), err, MaxPMPeerListLimit)
+	}
+	for _, item := range list {
+		if item.PeerID == 2000 {
+			t.Fatal("expired peer 2000 should not appear in ListPMPeers")
+		}
+	}
+
+	// 4. AFK NotifyOnReturn preference persists on inactive row, across SetAFK, and ClearAFKWithNotify.
+	if err := store.SetAFKNotify(ctx, ownerID, true, 500); err != nil {
+		t.Fatalf("SetAFKNotify(true): %v", err)
+	}
+	afkSt, err := store.GetAFK(ctx, ownerID)
+	if err != nil || afkSt.Enabled || !afkSt.NotifyOnReturn {
+		t.Fatalf("GetAFK after SetAFKNotify = (%+v, %v), want Enabled=false NotifyOnReturn=true", afkSt, err)
+	}
+	if _, err := store.SetAFK(ctx, ownerID, "coffee", 501); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+	cleared, notify, err := store.ClearAFKWithNotify(ctx, ownerID, 502)
+	if err != nil || !cleared || !notify {
+		t.Fatalf("ClearAFKWithNotify #1 = (%v, %v, %v), want (true, true, nil)", cleared, notify, err)
+	}
+	cleared2, notify2, err := store.ClearAFKWithNotify(ctx, ownerID, 503)
+	if err != nil || cleared2 || notify2 {
+		t.Fatalf("ClearAFKWithNotify #2 = (%v, %v, %v), want (false, false, nil)", cleared2, notify2, err)
+	}
+	afkSt, err = store.GetAFK(ctx, ownerID)
+	if err != nil || afkSt.Enabled || !afkSt.NotifyOnReturn {
+		t.Fatalf("GetAFK after clear = (%+v, %v), want NotifyOnReturn preserved", afkSt, err)
+	}
+}

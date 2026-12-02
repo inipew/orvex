@@ -152,6 +152,12 @@ ALTER TABLE pmpermit_peers ADD COLUMN last_warn_msg_id INTEGER NOT NULL DEFAULT 
 const phase3ReplaySentSchemaSQL = `
 ALTER TABLE pmpermit_peers ADD COLUMN last_warn_sent INTEGER NOT NULL DEFAULT 0 CHECK (last_warn_sent IN (0, 1));`
 
+const phase3PMAutoApproveSchemaSQL = `
+ALTER TABLE pmpermit_config ADD COLUMN autoapprove INTEGER NOT NULL DEFAULT 1 CHECK (autoapprove IN (0, 1));`
+
+const phase3AFKNotifySchemaSQL = `
+ALTER TABLE afk_state ADD COLUMN notify_on_return INTEGER NOT NULL DEFAULT 0 CHECK (notify_on_return IN (0, 1));`
+
 // Phase3 returns the fixed, strictly ordered SQLite migrations required
 // through Phase 3, extending Phase2 non-destructively.
 func Phase3() []sqlite.Migration {
@@ -171,6 +177,16 @@ func Phase3() []sqlite.Migration {
 			Version: 7,
 			Name:    "add_pmpermit_warn_delivered",
 			SQL:     phase3ReplaySentSchemaSQL,
+		},
+		sqlite.Migration{
+			Version: 8,
+			Name:    "add_pmpermit_autoapprove",
+			SQL:     phase3PMAutoApproveSchemaSQL,
+		},
+		sqlite.Migration{
+			Version: 9,
+			Name:    "add_afk_notify_on_return",
+			SQL:     phase3AFKNotifySchemaSQL,
 		},
 	)
 	return migs
