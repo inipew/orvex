@@ -100,7 +100,9 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 				OnSent: func(peer runtime.PeerKey, msgID int) {
 					botSent.Record(peer, msgID)
 					if cfg.Provenance != nil {
-						if err := cfg.Provenance.RecordBotSentMessage(context.Background(), cfg.SelfID, int(peer.Kind), peer.ID, msgID, time.Now().Unix()); err != nil && cfg.Logger != nil {
+						writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer cancel()
+						if err := cfg.Provenance.RecordBotSentMessage(writeCtx, cfg.SelfID, int(peer.Kind), peer.ID, msgID, time.Now().Unix()); err != nil && cfg.Logger != nil {
 							cfg.Logger.Warn("failed to durably record bot-sent provenance", zap.Error(err))
 						}
 					}

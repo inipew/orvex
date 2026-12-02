@@ -1686,3 +1686,89 @@ func TestBotSentProvenanceConcurrentAccess(t *testing.T) {
 		t.Fatalf("expected latest recorded message 200 to be present")
 	}
 }
+type failingProvenanceStore struct {
+	recordErr error
+	lookupErr error
+}
+
+func (f *failingProvenanceStore) RecordBotSentMessage(_ context.Context, _ int64, _ int, _ int64, _ int, _ int64) error {
+	return f.recordErr
+}
+
+func (f *failingProvenanceStore) IsBotSentMessage(_ context.Context, _ int64, _ int, _ int64, _ int) (bool, error) {
+	return false, f.lookupErr
+}
+
+func TestBotSentProvenanceWriteAndLookupFailures(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 6666
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 3, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	// 1. Write failure: in-memory tracker still protects Out=true echo from auto-approving.
+	prov := &failingProvenanceStore{recordErr: errors.New("disk full")}
+	mock := tgmock.NewRequire(t)
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9501, Out: true})
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(mock),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: prov,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 1, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  peer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 9501, Out: true, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "wait"},
+		},
+	}); err != nil {
+		t.Fatalf("Out=true after write failure: %v", err)
+	}
+	rec, ok, err := env.store.GetPMPeer(ctx, ownerID, peerID, 1001)
+	if err != nil || !ok || rec.Status != appstore.PMStatusPending {
+		t.Fatalf("peer after write failure = (%+v, %v, %v), want pending", rec, ok, err)
+	}
+
+	// 2. Lookup failure on cache miss: fail-closed (returns error, does not auto-approve).
+	prov.lookupErr = errors.New("sqlite read failed")
+	err = handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  peer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 9999, Out: true, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "unknown"},
+		},
+	})
+	if !errors.Is(err, prov.lookupErr) {
+		t.Fatalf("expected lookup error %v, got %v", prov.lookupErr, err)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1002)
+	if err != nil || rec.Status != appstore.PMStatusPending {
+		t.Fatalf("peer after lookup failure = (%+v, %v), want pending", rec, err)
+	}
+}
