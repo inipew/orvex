@@ -21,7 +21,16 @@ import (
 
 const defaultPMWarningMessage = "This account uses PM Permit. Please wait for approval."
 
-const defaultPMFinalBlockNotice = "Pemberitahuan Pemblokiran\n\nAnda telah mengirim pesan berulang kali tanpa persetujuan dan melewati batas peringatan PMPermit.\n\nAktivitas ini dianggap sebagai spam. Oleh karena itu, akun Anda akan saya blokir melalui Telegram.\n\nPesan ini merupakan pemberitahuan terakhir."
+const pmExternalRPCTimeout = 15 * time.Second
+
+func finalBlockNoticeForLocale(locale string) string {
+	switch strings.ToLower(strings.TrimSpace(locale)) {
+	case "id", "id-id", "in":
+		return "Pemberitahuan Pemblokiran\n\nAnda telah mengirim pesan berulang kali tanpa persetujuan dan melewati batas peringatan PMPermit.\n\nAktivitas ini dianggap sebagai spam. Pemberitahuan terakhir telah diberikan dan proses pemblokiran Telegram akan dilakukan."
+	default:
+		return "Block Notice\n\nYou have repeatedly sent messages without approval and exceeded the PM Permit warning limit.\n\nThis activity is treated as spam. This is the final notice, and a Telegram block will now be initiated."
+	}
+}
 
 // PMPermitStore is the narrow persistence contract required by the PM Permit
 // plugin (implemented by appstore.SQLiteStore).
@@ -263,6 +272,10 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 			return rErr
 		case "disapprove":
 			if err := p.store.DeletePMPeer(c.Ctx, c.SelfID, targetID); err != nil {
+				if errors.Is(err, appstore.ErrPMDeleteBlockedByTelegramState) {
+					_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Cannot disapprove peer %d while Telegram block/notice state is active; use .pmpermit unblock %d or .pmpermit retry %d first.", targetID, targetID, targetID))
+					return rErr
+				}
 				return p.replyStoreError(c, "disapprove peer", err)
 			}
 			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Disapproved PM peer: %d", targetID))
@@ -276,6 +289,10 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 		case "reset":
 			found, err := p.store.ResetPMPeer(c.Ctx, c.SelfID, targetID, nowUnix, appstore.DefaultPMPeerTTL)
 			if err != nil {
+				if errors.Is(err, appstore.ErrPMOperationInFlight) {
+					_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Cannot reset peer %d while a Telegram notice/block/unblock operation is in flight.", targetID))
+					return rErr
+				}
 				return p.replyStoreError(c, "reset peer", err)
 			}
 			if !found {
@@ -334,6 +351,31 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 		return rErr
 
 	case "status":
+		if targetID, errMsg := resolveTargetPeerID(c, restArgs); errMsg == "" {
+			st, foundPeer, pErr := p.store.GetPMPeer(c.Ctx, c.SelfID, targetID, nowUnix)
+			if pErr != nil {
+				return p.replyStoreError(c, "get peer status", pErr)
+			}
+			if !foundPeer {
+				_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("No active PM peer state found for %d.", targetID))
+				return rErr
+			}
+			lastErr := st.TelegramBlockError
+			if lastErr == "" {
+				lastErr = st.BlockNoticeError
+			}
+			if strings.HasPrefix(lastErr, "inflight:") {
+				lastErr = "in_flight"
+			}
+			if lastErr == "" {
+				lastErr = "none"
+			}
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf(
+				"Peer: %d\nLocal: %s (warns=%d)\nFinal notice: %s\nTelegram: %s\nLast error: %s",
+				st.PeerID, formatPMStatus(st.Status), st.WarnCount, st.BlockNoticeStatus, st.TelegramBlockStatus, lastErr,
+			))
+			return rErr
+		}
 		cfg, found, err := p.store.GetPMConfig(c.Ctx, c.SelfID)
 		if err != nil {
 			return p.replyStoreError(c, "load pmpermit status", err)
@@ -676,16 +718,20 @@ func (p *PMPermitController) executeTelegramBlockWithPeer(ctx context.Context, s
 	}
 	if err != nil {
 		safeErr := sanitizeTGError(err)
-		_, _ = p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr)
-		if p.logger != nil {
+		if _, fErr := p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr); fErr != nil && p.logger != nil {
+			p.logger.Warn("pmpermit telegram block peer resolve failed and persist failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err), zap.NamedError("persist_error", fErr))
+		} else if p.logger != nil {
 			p.logger.Warn("pmpermit telegram block peer resolve failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err))
 		}
 		return false, safeErr
 	}
-	if err := p.blocker.BlockUser(ctx, validPeer); err != nil {
+	rpcCtx, cancel := context.WithTimeout(ctx, pmExternalRPCTimeout)
+	defer cancel()
+	if err := p.blocker.BlockUser(rpcCtx, validPeer); err != nil {
 		safeErr := sanitizeTGError(err)
-		_, _ = p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr)
-		if p.logger != nil {
+		if _, fErr := p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr); fErr != nil && p.logger != nil {
+			p.logger.Warn("pmpermit telegram block failed and persist failed", zap.Int64("peer_id", peerID), zap.String("err", safeErr), zap.NamedError("persist_error", fErr))
+		} else if p.logger != nil {
 			p.logger.Warn("pmpermit telegram block failed", zap.Int64("peer_id", peerID), zap.String("err", safeErr))
 		}
 		return false, safeErr
@@ -811,10 +857,13 @@ func (p *PMPermitController) executeFinalBlockNotice(ctx context.Context, selfID
 	if !claimed {
 		return false
 	}
-	if err := sendNotice(ctx, defaultPMFinalBlockNotice); err != nil {
+	rpcCtx, cancel := context.WithTimeout(ctx, pmExternalRPCTimeout)
+	defer cancel()
+	if err := sendNotice(rpcCtx, finalBlockNoticeForLocale("")); err != nil {
 		safeErr := sanitizeTGError(err)
-		_, _ = p.store.FinishPMBlockNotice(ctx, selfID, peerID, claimToken, appstore.BlockNoticeFailed, p.nowFn().Unix(), safeErr)
-		if p.logger != nil {
+		if _, fErr := p.store.FinishPMBlockNotice(ctx, selfID, peerID, claimToken, appstore.BlockNoticeFailed, p.nowFn().Unix(), safeErr); fErr != nil && p.logger != nil {
+			p.logger.Warn("pmpermit final block notice send failed and persist failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err), zap.NamedError("persist_error", fErr))
+		} else if p.logger != nil {
 			p.logger.Warn("pmpermit final block notice send failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err))
 		}
 		return false

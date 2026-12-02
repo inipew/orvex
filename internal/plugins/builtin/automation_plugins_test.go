@@ -288,7 +288,7 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 
 	// 4th message transitions to local blocked and is silently suppressed.
 	sendMsg(strangerID, "hi 4", false)
-	if len(sentReplies) != 4 || !strings.Contains(sentReplies[3], "Pemberitahuan Pemblokiran") {
+	if len(sentReplies) != 4 || !strings.Contains(sentReplies[3], "Block Notice") {
 		t.Fatalf("expected 3 warnings + 1 final block notice, got %v", sentReplies)
 	}
 
@@ -308,17 +308,15 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 		t.Fatalf("normal outgoing message must auto-clear AFK, got (%+v, %v)", st, err)
 	}
 
-	// Approve/disapprove aliases (a / da / block). Reset strangerID first since blocked peers require unblock.
-	if _, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("pmpermit reset %d", strangerID)); err != nil {
-		t.Fatalf("pmpermit reset: %v", err)
-	}
-	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("a %d", strangerID)); err != nil || !strings.Contains(out, "Approved") {
+	// Approve/disapprove aliases (a / da / block) on a clean peer.
+	const aliasPeerID int64 = 599
+	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("a %d", aliasPeerID)); err != nil || !strings.Contains(out, "Approved") {
 		t.Fatalf("a alias = (%q, %v)", out, err)
 	}
-	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("da %d", strangerID)); err != nil || !strings.Contains(out, "Disapproved") {
+	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("da %d", aliasPeerID)); err != nil || !strings.Contains(out, "Disapproved") {
 		t.Fatalf("da alias = (%q, %v)", out, err)
 	}
-	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("block %d", strangerID)); err != nil || !strings.Contains(out, "Locally suppressed") {
+	if out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, fmt.Sprintf("block %d", aliasPeerID)); err != nil || !strings.Contains(out, "Locally suppressed") {
 		t.Fatalf("block alias = (%q, %v)", out, err)
 	}
 }
@@ -2320,6 +2318,77 @@ func TestPMPermitFinalBlockNoticeOrderFailureAndRetry(t *testing.T) {
 	n2, err := env.store.ClaimPMBlockNotice(ctx, ownerID, peerID, 1013, "ntok-2")
 	if err != nil || n2 {
 		t.Fatalf("concurrent ClaimPMBlockNotice = (%v, %v), want (false, nil)", n2, err)
+	}
+}
+
+func TestPMPermitLifecycleSafetyValidationAndUX(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 9950
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 1, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	blocker := &fakePMBlocker{}
+	env.pmpermit.SetTelegramBlocker(blocker)
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 995001}, nil
+	})
+	env.pmpermit.SetBlockedUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 995001}, nil
+	})
+
+	// Seed a telegram_blocked peer.
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerID, 1, 1, 1000, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerID, 2, 1, 1001, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 2: %v", err)
+	}
+	if err := env.store.SetPMTelegramBlockStatus(ctx, ownerID, peerID, appstore.TGBlockBlocked, 1002, ""); err != nil {
+		t.Fatalf("SetPMTelegramBlockStatus: %v", err)
+	}
+
+	// AT-02: disapprove / DeletePMPeer must be rejected while telegram_blocked.
+	if err := env.store.DeletePMPeer(ctx, ownerID, peerID); !errors.Is(err, appstore.ErrPMDeleteBlockedByTelegramState) {
+		t.Fatalf("DeletePMPeer(telegram_blocked) = %v, want ErrPMDeleteBlockedByTelegramState", err)
+	}
+
+	// AT-01: reset -> unblock still succeeds.
+	if okReset, err := env.store.ResetPMPeer(ctx, ownerID, peerID, 1003, appstore.DefaultPMPeerTTL); err != nil || !okReset {
+		t.Fatalf("ResetPMPeer = (%v, %v), want (true, nil)", okReset, err)
+	}
+	if _, err := env.store.BeginPMUnblock(ctx, ownerID, peerID, 1004, "u-tok-1"); err != nil {
+		t.Fatalf("BeginPMUnblock after reset: %v", err)
+	}
+	// AT-05: DeletePMPeer while unblock_pending must be rejected.
+	if err := env.store.DeletePMPeer(ctx, ownerID, peerID); !errors.Is(err, appstore.ErrPMDeleteBlockedByTelegramState) {
+		t.Fatalf("DeletePMPeer(unblock_pending) = %v, want ErrPMDeleteBlockedByTelegramState", err)
+	}
+	// AT-03/AT-04: ResetPMPeer while inflight unblock_pending must be rejected.
+	if _, err := env.store.ResetPMPeer(ctx, ownerID, peerID, 1005, appstore.DefaultPMPeerTTL); !errors.Is(err, appstore.ErrPMOperationInFlight) {
+		t.Fatalf("ResetPMPeer(inflight unblock) = %v, want ErrPMOperationInFlight", err)
+	}
+	now := time.Now().Unix()
+	if completed, err := env.store.CompletePMUnblock(ctx, ownerID, peerID, "u-tok-1", now); err != nil || !completed {
+		t.Fatalf("CompletePMUnblock = (%v, %v), want (true, nil)", completed, err)
+	}
+
+	// AT-13: .pmpermit status <user> shows Local, Final notice, Telegram, Last error.
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, "pmpermit status 9950")
+	if err != nil || !strings.Contains(out, "Local:") || !strings.Contains(out, "Final notice:") || !strings.Contains(out, "Telegram:") {
+		t.Fatalf(".pmpermit status 9950 = (%q, %v)", out, err)
+	}
+
+	// AT-14: Locale id and en.
+	if !strings.Contains(finalBlockNoticeForLocale("id"), "Pemberitahuan Pemblokiran") {
+		t.Fatalf("expected Indonesian notice for locale id")
+	}
+	if !strings.Contains(finalBlockNoticeForLocale("en"), "Block Notice") {
+		t.Fatalf("expected English notice for locale en")
 	}
 }
 
