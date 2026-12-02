@@ -1428,3 +1428,167 @@ func TestPMPermitBotSentProvenanceAndManualOwnerReply(t *testing.T) {
 		t.Fatalf("peer C status after bot-sent replies = %s, want %s", recC.Status, appstore.PMStatusPending)
 	}
 }
+
+func TestAFKReplyProvenanceAndOwnerMessageExclusion(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 3001
+	const groupID int64 = 4001
+
+	if _, err := env.store.SetAFK(ctx, ownerID, "away", 1000); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+
+	mock := tgmock.NewRequire(t)
+	// AFK reply to incoming PM returns *tg.UpdatesCombined.
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdatesCombined{
+		Updates: []tg.UpdateClass{&tg.UpdateMessageID{ID: 6001}},
+	})
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      tg.NewClient(mock),
+		PMPermit: env.pmpermit,
+		AFK:      env.afk,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+	}
+
+	// 1. Incoming PM triggers AFK reply (ID 6001).
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 1, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hello"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM: %v", err)
+	}
+
+	// 2. Out=true echo and replay of AFK reply (6001) must NOT clear AFK.
+	for _, attempt := range []string{"echo", "replay"} {
+		if err := handler(ctx, runtime.WorkItem{
+			Class: runtime.ClassA,
+			Peer:  peer,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: 6001, Out: true, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "AFK"},
+			},
+		}); err != nil {
+			t.Fatalf("AFK reply Out=true (%s): %v", attempt, err)
+		}
+	}
+	afkState, err := env.store.GetAFK(ctx, ownerID)
+	if err != nil {
+		t.Fatalf("GetAFK: %v", err)
+	}
+	if !afkState.Enabled || afkState.Reason != "away" {
+		t.Fatalf("AFK after bot-sent Out=true = %+v, want Enabled=true", afkState)
+	}
+
+	// 3. Replying to bot-sent message ID 6001 in a group must NOT be treated as replying to owner's manual message.
+	groupPeer := runtime.PeerKey{Kind: runtime.PeerChat, ID: groupID}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  groupPeer,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{
+				ID:      2,
+				Out:     false,
+				PeerID:  &tg.PeerChat{ChatID: groupID},
+				FromID:  &tg.PeerUser{UserID: peerID},
+				ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 6001},
+				Message: "replying to bot",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("group reply to bot message: %v", err)
+	}
+}
+
+func TestBotSentProvenanceUpdatesContainersAndEviction(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 3002
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 5, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	mock := tgmock.NewRequire(t)
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.Updates{
+		Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: &tg.Message{ID: 7001, PeerID: &tg.PeerUser{UserID: peerID}}}},
+	})
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdatesCombined{
+		Updates: []tg.UpdateClass{&tg.UpdateNewChannelMessage{Message: &tg.Message{ID: 7002, PeerID: &tg.PeerUser{UserID: peerID}}}},
+	})
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      tg.NewClient(mock),
+		PMPermit: env.pmpermit,
+		AFK:      env.afk,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{&tg.User{ID: peerID, AccessHash: 1}},
+	}
+
+	for i, botMsgID := range []int{7001, 7002} {
+		if err := handler(ctx, runtime.WorkItem{
+			Class:    runtime.ClassA,
+			Peer:     peer,
+			Entities: entities,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: i + 1, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+			},
+		}); err != nil {
+			t.Fatalf("incoming PM %d: %v", i+1, err)
+		}
+		if err := handler(ctx, runtime.WorkItem{
+			Class: runtime.ClassA,
+			Peer:  peer,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: botMsgID, Out: true, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "warn"},
+			},
+		}); err != nil {
+			t.Fatalf("Out=true for container msg %d: %v", botMsgID, err)
+		}
+	}
+
+	rec, ok, err := env.store.GetPMPeer(ctx, ownerID, peerID, 1001)
+	if err != nil || !ok || rec.Status != appstore.PMStatusPending {
+		t.Fatalf("peer after Updates & UpdatesCombined bot replies = (%+v, %v, %v), want pending", rec, ok, err)
+	}
+
+	// Verify bounded eviction in botSentTracker.
+	tracker := newBotSentTracker(3)
+	tracker.Record(peer, 1)
+	tracker.Record(peer, 2)
+	tracker.Record(peer, 3)
+	tracker.Record(peer, 4)
+	if tracker.IsBotSent(peer, 1) {
+		t.Fatalf("expected oldest entry (1) to be evicted")
+	}
+	for _, id := range []int{2, 3, 4} {
+		if !tracker.IsBotSent(peer, id) {
+			t.Fatalf("expected entry %d to remain in tracker", id)
+		}
+	}
+}

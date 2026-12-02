@@ -257,20 +257,27 @@ func extractSentMessageID(u tg.UpdatesClass) int {
 	case *tg.UpdateShortSentMessage:
 		return v.ID
 	case *tg.Updates:
-		for _, upd := range v.Updates {
-			if nm, ok := upd.(*tg.UpdateNewMessage); ok {
-				if msg, ok := nm.Message.(*tg.Message); ok {
-					return msg.ID
-				}
+		return extractMessageIDFromUpdates(v.Updates)
+	case *tg.UpdatesCombined:
+		return extractMessageIDFromUpdates(v.Updates)
+	}
+	return 0
+}
+
+func extractMessageIDFromUpdates(updates []tg.UpdateClass) int {
+	for _, upd := range updates {
+		if nm, ok := upd.(*tg.UpdateNewMessage); ok {
+			if msg, ok := nm.Message.(*tg.Message); ok {
+				return msg.ID
 			}
-			if nm, ok := upd.(*tg.UpdateNewChannelMessage); ok {
-				if msg, ok := nm.Message.(*tg.Message); ok {
-					return msg.ID
-				}
+		}
+		if nm, ok := upd.(*tg.UpdateNewChannelMessage); ok {
+			if msg, ok := nm.Message.(*tg.Message); ok {
+				return msg.ID
 			}
-			if mid, ok := upd.(*tg.UpdateMessageID); ok {
-				return mid.ID
-			}
+		}
+		if mid, ok := upd.(*tg.UpdateMessageID); ok {
+			return mid.ID
 		}
 	}
 	return 0

@@ -106,7 +106,9 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 				}
 			}
 			if cfg.AFK != nil {
-				cfg.AFK.RecordOwnerMessage(w.Peer, msg.ID)
+				if msg.Out && !isBotSent {
+					cfg.AFK.RecordOwnerMessage(w.Peer, msg.ID)
+				}
 				// Clear AFK on manual outgoing owner activity except the .afk command
 				// itself and ORVEX-originated automatic replies.
 				if msg.Out && !isBotSent && cmdName != "afk" {
@@ -291,6 +293,12 @@ func isBotUser(userID int64, entities runtime.EntityContext) bool {
 	return false
 }
 
+// botSentTracker is an in-memory, best-effort bounded provenance cache of
+// (peer, msgID) pairs sent via TGResponder.Reply. It is safe for concurrent
+// access and prevents in-process Out=true update echoes and replays within the
+// bounded capacity (1024 entries) from being treated as manual owner activity;
+// entries are not persisted across process restarts and oldest entries are
+// evicted once capacity is exceeded.
 type botSentTracker struct {
 	mu    sync.Mutex
 	cap   int
