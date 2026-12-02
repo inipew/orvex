@@ -12,6 +12,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/tgmock"
 
 	"github.com/inipew/orvex/internal/plugins"
@@ -1845,13 +1846,51 @@ func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
 		t.Fatalf("blocked peer after manual outgoing = (%+v, %v), want still blocked", rec, err)
 	}
 
+	// Unblock fails on PEER_ID_INVALID and CONTACT_ID_INVALID -> local suppression remains active.
+	for _, code := range []string{"PEER_ID_INVALID", "CONTACT_ID_INVALID"} {
+		blocker.unblockErr = tgerr.New(400, code)
+		mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9102, Out: true})
+		if err := handler(ctx, runtime.WorkItem{
+			Class:    runtime.ClassA,
+			Peer:     ownerPeer,
+			Entities: entities,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: 11, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 7777"},
+			},
+		}); err != nil {
+			t.Fatalf(".pmpermit unblock (%s): %v", code, err)
+		}
+		rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1003)
+		if err != nil || rec.Status != appstore.PMStatusBlocked || rec.TelegramBlockStatus != appstore.TGUnblockFailed {
+			t.Fatalf("after %s unblock = (%+v, %v), want (blocked, unblock_failed)", code, rec, err)
+		}
+	}
+
+	// Unblock idempotent when Telegram reports USER_NOT_BLOCKED -> resets to pending + not_requested.
+	blocker.unblockErr = tgerr.New(400, "USER_NOT_BLOCKED")
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9103, Out: true})
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 12, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 7777"},
+		},
+	}); err != nil {
+		t.Fatalf(".pmpermit unblock (idempotent): %v", err)
+	}
+	if u, ok := blocker.lastUnblockPeer.(*tg.InputPeerUser); !ok || u.AccessHash != 777001 {
+		t.Fatalf("lastUnblockPeer = %#v, want InputPeerUser with AccessHash=777001", blocker.lastUnblockPeer)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1004)
+	if err != nil || rec.Status != appstore.PMStatusPending || rec.WarnCount != 0 || rec.TelegramBlockStatus != appstore.TGBlockNotRequested {
+		t.Fatalf("after idempotent unblock = (%+v, %v), want (pending, warns=0, not_requested)", rec, err)
+	}
+
 	// Block fails when peer cannot be resolved (no RPC called, status=block_failed).
 	env.pmpermit.SetUserPeerResolver(func(_ context.Context, _ int64) (tg.InputPeerClass, error) {
 		return nil, errors.New("peer not in cache")
 	})
-	if _, err := env.store.ResetPMPeer(ctx, ownerID, peerID, 1004, appstore.DefaultPMPeerTTL); err != nil {
-		t.Fatalf("ResetPMPeer: %v", err)
-	}
 	prevCalls := blocker.blockCalls
 	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9104, Out: true})
 	for _, msgID := range []int{20, 21} {
@@ -1893,6 +1932,29 @@ func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
 	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1006)
 	if err != nil || rec.Status != appstore.PMStatusBlocked {
 		t.Fatalf("blocked peer after manual approve = (%+v, %v), want still blocked", rec, err)
+	}
+
+	// PB-7: concurrent BeginPMUnblock — only one caller wins.
+	type unblockRes struct {
+		err error
+	}
+	ch := make(chan unblockRes, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, bErr := env.store.BeginPMUnblock(ctx, ownerID, peerID, 1007)
+			ch <- unblockRes{err: bErr}
+		}()
+	}
+	r1, r2 := <-ch, <-ch
+	wins := 0
+	if r1.err == nil {
+		wins++
+	}
+	if r2.err == nil {
+		wins++
+	}
+	if wins != 1 {
+		t.Fatalf("concurrent BeginPMUnblock wins = %d (errs: %v, %v), want 1", wins, r1.err, r2.err)
 	}
 }
 

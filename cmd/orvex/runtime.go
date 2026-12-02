@@ -231,6 +231,25 @@ func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ 
 						return &tg.InputPeerUser{UserID: userID, AccessHash: val.AccessHash}, nil
 					}
 				}
+				if tgClient, ok := api.(*tg.Client); ok {
+					if blocked, bErr := tgClient.ContactsGetBlocked(ctx, &tg.ContactsGetBlockedRequest{Limit: 100}); bErr == nil {
+						var users []tg.UserClass
+						switch v := blocked.(type) {
+						case *tg.ContactsBlocked:
+							users = v.Users
+						case *tg.ContactsBlockedSlice:
+							users = v.Users
+						}
+						for _, uc := range users {
+							if u, ok := uc.(*tg.User); ok && u.ID == userID && u.AccessHash != 0 {
+								if lc.peerStore != nil {
+									_ = lc.peerStore.Save(ctx, peers.Key{Prefix: "users_", ID: u.ID}, peers.Value{AccessHash: u.AccessHash})
+								}
+								return &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
+							}
+						}
+					}
+				}
 				if resolveErr != nil {
 					return nil, resolveErr
 				}
