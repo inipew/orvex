@@ -118,6 +118,7 @@ func TestAFKPluginLifecycleCooldownPersistenceAndRace(t *testing.T) {
 	env := setupAutomationTest(t)
 	const ownerID int64 = 100
 	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	env.pmpermit.nowFn = func() time.Time { return time.Unix(3000, 0) }
 
 	// 1. Enable, update reason, disable.
 	out, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, "afk grabbing coffee")
@@ -177,7 +178,7 @@ func TestAFKPluginLifecycleCooldownPersistenceAndRace(t *testing.T) {
 			if idx%2 == 0 {
 				_, _ = env.store.SetAFK(ctx, ownerID, "r", int64(idx+1))
 			} else {
-				env.afk.OnOwnerActivity(ctx, ownerID)
+				_, _, _ = env.afk.OnOwnerActivity(ctx, ownerID)
 			}
 		}(i)
 	}
@@ -1118,9 +1119,9 @@ func TestAFKNotifyOnReturnAndSilentAutoClear(t *testing.T) {
 	if _, err := env.store.SetAFK(ctx, ownerID, "away3", 2001); err != nil {
 		t.Fatalf("SetAFK: %v", err)
 	}
-	cleared, notify := env.afk.OnOwnerActivity(ctx, ownerID)
-	if !cleared || !notify {
-		t.Fatalf("OnOwnerActivity = (%v, %v), want (true, true)", cleared, notify)
+	cleared, notify, err := env.afk.OnOwnerActivity(ctx, ownerID)
+	if err != nil || !cleared || !notify {
+		t.Fatalf("OnOwnerActivity = (%v, %v, %v), want (true, true, nil)", cleared, notify, err)
 	}
 	env.afk.SendReturnNotification(ctx, pmPeer, func() (runtime.Responder, error) {
 		return &failingReplyResponder{failNext: true}, nil
@@ -1128,5 +1129,141 @@ func TestAFKNotifyOnReturnAndSilentAutoClear(t *testing.T) {
 	st, err = env.store.GetAFK(ctx, ownerID)
 	if err != nil || st.Enabled {
 		t.Fatalf("failed SendReturnNotification must not restore AFK, got %+v (err=%v)", st, err)
+	}
+}
+
+func TestPMPermitPaginationAndCapReachedNonFatal(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	env.pmpermit.nowFn = func() time.Time { return time.Unix(3000, 0) }
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 3, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	// 1. Seed 55 peers and verify .pmpermit list pagination (page 1 = 50 + next hint, page 2 = 5).
+	for i := 0; i < 55; i++ {
+		if err := env.store.SetPMPeerStatus(ctx, ownerID, int64(2000+i), appstore.PMStatusApproved, int64(1000+i), time.Hour); err != nil {
+			t.Fatalf("SetPMPeerStatus(%d): %v", i, err)
+		}
+	}
+	out1, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, "pmpermit list")
+	if err != nil || !strings.Contains(out1, "page 1, showing 50") || !strings.Contains(out1, ".pmpermit list 2") {
+		t.Fatalf("list page 1 = (%q, %v)", out1, err)
+	}
+	out2, err := execAutoCmd(t, env.reg, ownerID, ownerID, ownerPeer, "pmpermit list 2")
+	if err != nil || !strings.Contains(out2, "page 2, showing 5") || strings.Contains(out2, ".pmpermit list 3") {
+		t.Fatalf("list page 2 = (%q, %v)", out2, err)
+	}
+
+	// 2. Fill up to MaxPMPeerEntriesPerOwner (1000), including a suppressed peer.
+	if err := env.store.SetPMPeerStatus(ctx, ownerID, 9000, appstore.PMStatusBlocked, 2000, 0); err != nil {
+		t.Fatalf("SetPMPeerStatus(suppressed): %v", err)
+	}
+	for i := 56; i < appstore.MaxPMPeerEntriesPerOwner; i++ {
+		if err := env.store.SetPMPeerStatus(ctx, ownerID, int64(2000+i), appstore.PMStatusApproved, int64(2000+i), time.Hour); err != nil {
+			t.Fatalf("SetPMPeerStatus(%d): %v", i, err)
+		}
+	}
+
+	// Outgoing PM to peer 99999 when cap=1000 is nonfatal (returns nil), does NOT evict 9000,
+	// does NOT approve 99999, and 99999 still hits normal incoming PMPermit warning.
+	const overflowPeer int64 = 99999
+	overflowKey := runtime.PeerKey{Kind: runtime.PeerUser, ID: overflowPeer}
+	if err := env.pmpermit.OnOutgoingPM(ctx, ownerID, overflowKey); err != nil {
+		t.Fatalf("OnOutgoingPM at cap = %v, want nil (nonfatal)", err)
+	}
+	if stSup, ok, err := env.store.GetPMPeer(ctx, ownerID, 9000, 3000); err != nil || !ok || stSup.Status != appstore.PMStatusBlocked {
+		t.Fatalf("suppressed peer 9000 must not be evicted: (%+v, %v, %v)", stSup, ok, err)
+	}
+	if _, ok, err := env.store.GetPMPeer(ctx, ownerID, overflowPeer, 3000); err != nil || ok {
+		t.Fatalf("overflow peer must not be approved: (ok=%v, err=%v)", ok, err)
+	}
+	allowed, err := env.pmpermit.CheckIncomingPM(ctx, ownerID, overflowPeer, 500, false, overflowKey, func() (runtime.Responder, error) {
+		return &failingReplyResponder{}, nil
+	})
+	if err != nil && !errors.Is(err, appstore.ErrPMPeerLimitExceeded) {
+		t.Fatalf("CheckIncomingPM(overflow) unexpected err = %v", err)
+	}
+	if allowed {
+		t.Fatal("overflow peer must not be allowed")
+	}
+}
+
+type failingAFKStore struct {
+	AFKStore
+	clearErr error
+}
+
+func (f *failingAFKStore) ClearAFKWithNotify(context.Context, int64, int64) (bool, bool, error) {
+	return false, false, f.clearErr
+}
+
+func TestAFKPeerChatNotifyAndClearStorageErrorPropagated(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+
+	// 1. PeerChat outgoing owner message with notify on sends 1 return notification.
+	if err := env.store.SetAFKNotify(ctx, ownerID, true, 1000); err != nil {
+		t.Fatalf("SetAFKNotify: %v", err)
+	}
+	if _, err := env.store.SetAFK(ctx, ownerID, "away", 1001); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+	mock := tgmock.NewRequire(t)
+	var chatNotifies int
+	mock.ExpectFunc(func(bin.Encoder) { chatNotifies++ }).ThenResult(&tg.Updates{})
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      tg.NewClient(mock),
+		AFK:      env.afk,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  runtime.PeerKey{Kind: runtime.PeerChat, ID: 444},
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 1, Out: true, PeerID: &tg.PeerChat{ChatID: 444}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "back in group"},
+		},
+	}); err != nil {
+		t.Fatalf("PeerChat return notify: %v", err)
+	}
+	if chatNotifies != 1 {
+		t.Fatalf("chatNotifies = %d, want 1", chatNotifies)
+	}
+
+	// 2. ClearAFKWithNotify storage failure propagates through ClassAHandler (update NOT acked).
+	dbErr := errors.New("sqlite disk full")
+	_, failAFK, err := NewAFKPlugin(env.reg, &failingAFKStore{AFKStore: env.store, clearErr: dbErr}, nil)
+	if err != nil {
+		t.Fatalf("NewAFKPlugin: %v", err)
+	}
+	failHandler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      tg.NewClient(tgmock.NewRequire(t)),
+		AFK:      failAFK,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler(fail): %v", err)
+	}
+	err = failHandler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  runtime.PeerKey{Kind: runtime.PeerUser, ID: 555},
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 2, Out: true, PeerID: &tg.PeerUser{UserID: 555}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "hello"},
+		},
+	})
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("ClassAHandler on ClearAFKWithNotify failure = %v, want %v", err, dbErr)
 	}
 }

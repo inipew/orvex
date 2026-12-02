@@ -448,9 +448,13 @@ func TestAppStorePMAutoApproveResetListAndAFKNotify(t *testing.T) {
 			t.Fatalf("SetPMPeerStatus(%d): %v", i, err)
 		}
 	}
-	list, err := store.ListPMPeers(ctx, ownerID, 360, 100)
-	if err != nil || len(list) != MaxPMPeerListLimit {
-		t.Fatalf("ListPMPeers len = (%d, %v), want (%d, nil)", len(list), err, MaxPMPeerListLimit)
+	list, hasMore, err := store.ListPMPeers(ctx, ownerID, 360, 100, 0)
+	if err != nil || !hasMore || len(list) != MaxPMPeerListLimit {
+		t.Fatalf("ListPMPeers page 1 = (%d, hasMore=%v, %v), want (%d, true, nil)", len(list), hasMore, err, MaxPMPeerListLimit)
+	}
+	list2, hasMore2, err := store.ListPMPeers(ctx, ownerID, 360, MaxPMPeerListLimit, MaxPMPeerListLimit)
+	if err != nil || hasMore2 || len(list2) != 11 {
+		t.Fatalf("ListPMPeers page 2 = (%d, hasMore=%v, %v), want (11, false, nil)", len(list2), hasMore2, err)
 	}
 	for _, item := range list {
 		if item.PeerID == 2000 {

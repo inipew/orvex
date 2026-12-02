@@ -189,26 +189,27 @@ func (a *AFKController) handleCommand(c *runtime.CommandContext) error {
 
 // OnOwnerActivity clears AFK if currently enabled when the owner sends a
 // non-afk message. It returns whether this exact call performed the active ->
-// inactive transition and whether return notification is enabled.
-func (a *AFKController) OnOwnerActivity(ctx context.Context, selfID int64) (cleared bool, notify bool) {
+// inactive transition, whether return notification is enabled, and any
+// persistence error (never swallowed).
+func (a *AFKController) OnOwnerActivity(ctx context.Context, selfID int64) (cleared bool, notify bool, err error) {
 	if a == nil || selfID <= 0 {
-		return false, false
+		return false, false, nil
 	}
 	res, ok := a.reg.LookupCommand("afk")
 	if !ok || !res.Enabled {
-		return false, false
+		return false, false, nil
 	}
-	cleared, notify, err := a.store.ClearAFKWithNotify(ctx, selfID, a.nowFn().Unix())
+	cleared, notify, err = a.store.ClearAFKWithNotify(ctx, selfID, a.nowFn().Unix())
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("failed to auto-clear afk", zap.Error(err))
 		}
-		return false, false
+		return false, false, err
 	}
 	if cleared {
 		a.resetCooldowns()
 	}
-	return cleared, notify
+	return cleared, notify, nil
 }
 
 // SendReturnNotification makes at most one best-effort return notification

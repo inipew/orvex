@@ -26,7 +26,7 @@ type PMPermitStore interface {
 	GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUnix int64) (appstore.PMPeerState, bool, error)
 	SetPMPeerStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.PMPeerStatus, nowUnix int64, ttl time.Duration) error
 	ResetPMPeer(ctx context.Context, ownerUserID, peerID, nowUnix int64, ttl time.Duration) (bool, error)
-	ListPMPeers(ctx context.Context, ownerUserID, nowUnix int64, limit int) ([]appstore.PMPeerState, error)
+	ListPMPeers(ctx context.Context, ownerUserID, nowUnix int64, limit, offset int) ([]appstore.PMPeerState, bool, error)
 	DeletePMPeer(ctx context.Context, ownerUserID, peerID int64) error
 	RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, msgID, maxWarns int, nowUnix int64, ttl time.Duration) (appstore.PMPeerState, bool, error)
 	MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error
@@ -197,18 +197,35 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 		}
 
 	case "list":
-		peers, err := p.store.ListPMPeers(c.Ctx, c.SelfID, nowUnix, appstore.MaxPMPeerListLimit)
+		page := 1
+		if len(restArgs) > 0 {
+			parsedPage, pErr := strconv.Atoi(strings.TrimSpace(restArgs[0]))
+			if pErr != nil || parsedPage <= 0 {
+				_, rErr := c.Responder.EditOrReply(c.Ctx, "Usage: pmpermit list [page]")
+				return rErr
+			}
+			page = parsedPage
+		}
+		offset := (page - 1) * appstore.MaxPMPeerListLimit
+		peers, hasMore, err := p.store.ListPMPeers(c.Ctx, c.SelfID, nowUnix, appstore.MaxPMPeerListLimit, offset)
 		if err != nil {
 			return p.replyStoreError(c, "list pmpermit peers", err)
 		}
 		if len(peers) == 0 {
-			_, rErr := c.Responder.EditOrReply(c.Ctx, "No tracked PM peers.")
+			if page == 1 {
+				_, rErr := c.Responder.EditOrReply(c.Ctx, "No tracked PM peers.")
+				return rErr
+			}
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("No tracked PM peers on page %d.", page))
 			return rErr
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Tracked PM peers (%d, max %d):", len(peers), appstore.MaxPMPeerListLimit)
+		fmt.Fprintf(&b, "Tracked PM peers (page %d, showing %d, max %d):", page, len(peers), appstore.MaxPMPeerListLimit)
 		for _, peer := range peers {
 			fmt.Fprintf(&b, "\n- %d: %s (warns=%d)", peer.PeerID, formatPMStatus(peer.Status), peer.WarnCount)
+		}
+		if hasMore {
+			fmt.Fprintf(&b, "\nUse .pmpermit list %d for the next page.", page+1)
 		}
 		_, rErr := c.Responder.EditOrReply(c.Ctx, truncateHelpOutput(b.String()))
 		return rErr

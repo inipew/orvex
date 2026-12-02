@@ -104,7 +104,10 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 				cfg.AFK.RecordOwnerMessage(w.Peer, msg.ID)
 				// Clear AFK on any outgoing owner activity except the .afk command itself.
 				if msg.Out && cmdName != "afk" {
-					cleared, notify := cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+					cleared, notify, err := cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
+					if err != nil {
+						return err
+					}
 					if cleared && notify {
 						cfg.AFK.SendReturnNotification(ctx, w.Peer, getResponder)
 					}
