@@ -211,6 +211,7 @@ func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ 
 	}
 
 	if lc.p3.PMPermit != nil {
+		lc.p3.PMPermit.SetLocale(os.Getenv("ORVEX_LOCALE"))
 		if tgClient, ok := api.(*tg.Client); ok {
 			lc.p3.PMPermit.SetTelegramBlocker(builtin.TGClientBlocker{API: tgClient})
 		}

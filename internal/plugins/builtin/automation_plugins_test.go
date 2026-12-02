@@ -2560,6 +2560,33 @@ func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
 			t.Fatalf("expected BlockUser to receive context deadline")
 		}
 	}
+
+	// Stale block_pending -> ResetPMPeer -> BeginPMUnblock -> stale FinishPMTelegramBlock rejected -> CompletePMUnblock.
+	const staleBlockPeerID int64 = 9964
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleBlockPeerID, 30, 1, 6000, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleBlock 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleBlockPeerID, 31, 1, 6001, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleBlock 2: %v", err)
+	}
+	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, staleBlockPeerID, 6010, "b-stale"); err != nil || !claimed {
+		t.Fatalf("ClaimPMTelegramBlock = (%v, %v)", claimed, err)
+	}
+	// Reset after 30s stale lease succeeds -> status=pending, tg=block_pending.
+	if okReset, err := env.store.ResetPMPeer(ctx, ownerID, staleBlockPeerID, 6045, appstore.DefaultPMPeerTTL); err != nil || !okReset {
+		t.Fatalf("ResetPMPeer(stale block_pending) = (%v, %v), want (true, nil)", okReset, err)
+	}
+	// Explicit unblock is still allowed on pending + block_pending.
+	if _, err := env.store.BeginPMUnblock(ctx, ownerID, staleBlockPeerID, 6046, "u-after-reset"); err != nil {
+		t.Fatalf("BeginPMUnblock(pending + block_pending): %v", err)
+	}
+	// Late FinishPMTelegramBlock from stale token b-stale must NOT overwrite unblock_pending.
+	if staleDone, err := env.store.FinishPMTelegramBlock(ctx, ownerID, staleBlockPeerID, "b-stale", appstore.TGBlockBlocked, 6047, ""); err != nil || staleDone {
+		t.Fatalf("stale FinishPMTelegramBlock = (%v, %v), want (false, nil)", staleDone, err)
+	}
+	if completed, err := env.store.CompletePMUnblock(ctx, ownerID, staleBlockPeerID, "u-after-reset", 6048); err != nil || !completed {
+		t.Fatalf("CompletePMUnblock = (%v, %v), want (true, nil)", completed, err)
+	}
 }
 
 type failingProvenanceStore struct {

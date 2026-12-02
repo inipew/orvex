@@ -825,11 +825,11 @@ func (s *SQLiteStore) BeginPMUnblock(ctx context.Context, ownerUserID, peerID, n
 		`UPDATE pmpermit_peers
 		 SET telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ?
 		 WHERE owner_user_id = ? AND peer_id = ?
-		   AND (status = ? OR telegram_block_status IN (?, ?, ?, ?))
+		   AND (status = ? OR telegram_block_status IN (?, ?, ?, ?, ?))
 		   AND (telegram_block_status != ? OR telegram_block_error = 'complete_persist_failed' OR telegram_block_updated_at <= ?)`,
 		string(TGUnblockPending), nowUnix, inflightMarker,
 		ownerUserID, peerID,
-		string(PMStatusBlocked), string(TGBlockBlocked), string(TGBlockFailed), string(TGUnblockFailed), string(TGUnblockPending),
+		string(PMStatusBlocked), string(TGBlockBlocked), string(TGBlockPending), string(TGBlockFailed), string(TGUnblockFailed), string(TGUnblockPending),
 		string(TGUnblockPending), staleCutoff,
 	)
 	if err != nil {
