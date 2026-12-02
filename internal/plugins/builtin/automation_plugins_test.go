@@ -1274,3 +1274,157 @@ func TestAFKPeerChatNotifyAndClearStorageErrorPropagated(t *testing.T) {
 		t.Fatalf("ClassAHandler on ClearAFKWithNotify failure = %v, want %v", err, dbErr)
 	}
 }
+
+func TestPMPermitBotSentProvenanceAndManualOwnerReply(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	st := env.store
+
+	const ownerID int64 = 100
+	const peerBID int64 = 2001
+	const peerCID int64 = 2002
+
+	if err := st.SetPMConfig(ctx, ownerID, true, 3, "Please wait for approval.", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	var sendCount int
+	mock := tgmock.NewRequire(t)
+	mock.ExpectFunc(func(bin.Encoder) { sendCount++ }).ThenResult(&tg.UpdateShortSentMessage{ID: 5001, Out: true})
+	mock.ExpectFunc(func(bin.Encoder) { sendCount++ }).ThenResult(&tg.UpdateShortSentMessage{ID: 5002, Out: true})
+	mock.ExpectFunc(func(bin.Encoder) { sendCount++ }).ThenResult(&tg.UpdateShortSentMessage{ID: 5003, Out: true})
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:   ownerID,
+		Prefixes: []string{"."},
+		Registry: env.reg,
+		API:      tg.NewClient(mock),
+		PMPermit: env.pmpermit,
+		AFK:      env.afk,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peerB := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerBID}
+	peerC := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerCID}
+
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{
+			&tg.User{ID: peerBID, AccessHash: 1},
+			&tg.User{ID: peerCID, AccessHash: 2},
+		},
+	}
+
+	// 1. B sends incoming PM -> ORVEX sends warning (ID 5001) and records provenance.
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peerB,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 1, Out: false, PeerID: &tg.PeerUser{UserID: peerBID}, FromID: &tg.PeerUser{UserID: peerBID}, Message: "hi"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM 1: %v", err)
+	}
+	if sendCount != 1 {
+		t.Fatalf("sendCount after incoming PM 1 = %d, want 1", sendCount)
+	}
+
+	// 2. ORVEX's own warning Out=true update (ID 5001) and its replay do NOT auto-approve B.
+	for _, attempt := range []string{"initial", "replay"} {
+		if err := handler(ctx, runtime.WorkItem{
+			Class: runtime.ClassA,
+			Peer:  peerB,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: 5001, Out: true, PeerID: &tg.PeerUser{UserID: peerBID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "warning"},
+			},
+		}); err != nil {
+			t.Fatalf("bot-sent Out=true (%s): %v", attempt, err)
+		}
+	}
+	recB, ok, err := st.GetPMPeer(ctx, ownerID, peerBID, 1001)
+	if err != nil || !ok {
+		t.Fatalf("GetPMPeer(B) = (%+v, %v, %v)", recB, ok, err)
+	}
+	if recB.Status != appstore.PMStatusPending || recB.WarnCount != 1 {
+		t.Fatalf("peer B after bot-sent Out=true = (%s, warns=%d), want (pending, 1)", recB.Status, recB.WarnCount)
+	}
+
+	// 3. B sends 2nd incoming PM -> still treated as unapproved and warned again.
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peerB,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 2, Out: false, PeerID: &tg.PeerUser{UserID: peerBID}, FromID: &tg.PeerUser{UserID: peerBID}, Message: "hi again"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM 2: %v", err)
+	}
+	if sendCount != 2 {
+		t.Fatalf("sendCount after incoming PM 2 = %d, want 2", sendCount)
+	}
+	recB, _, err = st.GetPMPeer(ctx, ownerID, peerBID, 1002)
+	if err != nil {
+		t.Fatalf("GetPMPeer(B) after PM 2: %v", err)
+	}
+	if recB.Status != appstore.PMStatusPending || recB.WarnCount != 2 {
+		t.Fatalf("peer B after PM 2 = (%s, warns=%d), want (pending, 2)", recB.Status, recB.WarnCount)
+	}
+
+	// 4. Manual owner outgoing PM (ID 9001, not sent via TGResponder) DOES auto-approve B.
+	if err := handler(ctx, runtime.WorkItem{
+		Class: runtime.ClassA,
+		Peer:  peerB,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 9001, Out: true, PeerID: &tg.PeerUser{UserID: peerBID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "manual reply"},
+		},
+	}); err != nil {
+		t.Fatalf("manual owner Out=true: %v", err)
+	}
+	recB, _, err = st.GetPMPeer(ctx, ownerID, peerBID, 1003)
+	if err != nil {
+		t.Fatalf("GetPMPeer(B) after manual reply: %v", err)
+	}
+	if recB.Status != appstore.PMStatusApproved {
+		t.Fatalf("peer B status after manual owner reply = %s, want %s", recB.Status, appstore.PMStatusApproved)
+	}
+
+	// 5. ORVEX AFK + warning replies sent to unapproved peer C do NOT auto-approve C.
+	if err := st.SetAFKNotify(ctx, ownerID, true, 1004); err != nil {
+		t.Fatalf("SetAFKNotify: %v", err)
+	}
+	if _, err := st.SetAFK(ctx, ownerID, "brb", 1005); err != nil {
+		t.Fatalf("SetAFK: %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peerC,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 3, Out: false, PeerID: &tg.PeerUser{UserID: peerCID}, FromID: &tg.PeerUser{UserID: peerCID}, Message: "ping C"},
+		},
+	}); err != nil {
+		t.Fatalf("incoming PM C: %v", err)
+	}
+	// 5003 (warning) was sent by TGResponder to peer C.
+	for _, botMsgID := range []int{5003} {
+		if err := handler(ctx, runtime.WorkItem{
+			Class: runtime.ClassA,
+			Peer:  peerC,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: botMsgID, Out: true, PeerID: &tg.PeerUser{UserID: peerCID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: "bot reply"},
+			},
+		}); err != nil {
+			t.Fatalf("bot-sent Out=true to C (id=%d): %v", botMsgID, err)
+		}
+	}
+	recC, ok, err := st.GetPMPeer(ctx, ownerID, peerCID, 1006)
+	if err != nil || !ok {
+		t.Fatalf("GetPMPeer(C) = (%+v, %v, %v)", recC, ok, err)
+	}
+	if recC.Status != appstore.PMStatusPending {
+		t.Fatalf("peer C status after bot-sent replies = %s, want %s", recC.Status, appstore.PMStatusPending)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gotd/td/tg"
@@ -44,6 +45,7 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 	if len(prefixes) == 0 {
 		prefixes = []string{"."}
 	}
+	botSent := newBotSentTracker(1024)
 
 	return func(ctx context.Context, w runtime.WorkItem) error {
 		// Capture monotonic dispatch timestamp at the start of update processing.
@@ -85,7 +87,9 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 				Peer:         w.Peer,
 				TriggerMsgID: msg.ID,
 				IsOutgoing:   msg.Out,
+				RPCTimeout:   0,
 				TaskTracker:  cfg.TaskTracker,
+				OnSent:       botSent.Record,
 			})
 			if err != nil {
 				return nil, err
@@ -95,15 +99,17 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		}
 
 		if isOwner {
-			if msg.Out && cfg.PMPermit != nil {
+			isBotSent := msg.Out && botSent.IsBotSent(w.Peer, msg.ID)
+			if msg.Out && !isBotSent && cfg.PMPermit != nil {
 				if err := cfg.PMPermit.OnOutgoingPM(ctx, cfg.SelfID, w.Peer); err != nil {
 					return err
 				}
 			}
 			if cfg.AFK != nil {
 				cfg.AFK.RecordOwnerMessage(w.Peer, msg.ID)
-				// Clear AFK on any outgoing owner activity except the .afk command itself.
-				if msg.Out && cmdName != "afk" {
+				// Clear AFK on manual outgoing owner activity except the .afk command
+				// itself and ORVEX-originated automatic replies.
+				if msg.Out && !isBotSent && cmdName != "afk" {
 					cleared, notify, err := cfg.AFK.OnOwnerActivity(ctx, cfg.SelfID)
 					if err != nil {
 						return err
@@ -283,4 +289,52 @@ func isBotUser(userID int64, entities runtime.EntityContext) bool {
 		}
 	}
 	return false
+}
+
+type botSentTracker struct {
+	mu    sync.Mutex
+	cap   int
+	ring  []ownerMsgKey
+	index map[ownerMsgKey]struct{}
+}
+
+func newBotSentTracker(capacity int) *botSentTracker {
+	if capacity <= 0 {
+		capacity = 1024
+	}
+	return &botSentTracker{
+		cap:   capacity,
+		index: make(map[ownerMsgKey]struct{}, capacity),
+	}
+}
+
+func (b *botSentTracker) Record(peer runtime.PeerKey, msgID int) {
+	if b == nil || msgID <= 0 {
+		return
+	}
+	key := ownerMsgKey{peer: peer, msgID: msgID}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.index[key]; exists {
+		return
+	}
+	if len(b.ring) >= b.cap {
+		evict := b.ring[0]
+		copy(b.ring, b.ring[1:])
+		b.ring[len(b.ring)-1] = key
+		delete(b.index, evict)
+	} else {
+		b.ring = append(b.ring, key)
+	}
+	b.index[key] = struct{}{}
+}
+
+func (b *botSentTracker) IsBotSent(peer runtime.PeerKey, msgID int) bool {
+	if b == nil || msgID <= 0 {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.index[ownerMsgKey{peer: peer, msgID: msgID}]
+	return ok
 }

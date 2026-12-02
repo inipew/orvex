@@ -63,6 +63,9 @@ type TGResponderConfig struct {
 	IsOutgoing   bool
 	RPCTimeout   time.Duration
 	TaskTracker  *TaskTracker
+	// OnSent is invoked synchronously after Reply succeeds with a positive
+	// Telegram message ID so callers can track ORVEX-originated outgoing messages.
+	OnSent func(peer PeerKey, msgID int)
 }
 
 // TGResponder implements Responder over TGResponderAPI.
@@ -114,7 +117,11 @@ func (r *TGResponder) Reply(ctx context.Context, text string, opts ...ReplyOptio
 	if err != nil {
 		return 0, fmt.Errorf("runtime: responder reply: %w", err)
 	}
-	return extractSentMessageID(upd), nil
+	msgID := extractSentMessageID(upd)
+	if msgID > 0 && r.cfg.OnSent != nil {
+		r.cfg.OnSent(r.cfg.Peer, msgID)
+	}
+	return msgID, nil
 }
 
 func (r *TGResponder) Edit(ctx context.Context, msgID int, text string, opts ...ReplyOption) (int, error) {
