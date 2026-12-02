@@ -1958,6 +1958,151 @@ func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestPMPermitCP1ToCP4SafetyAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 8801
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 1, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	// 1. Zero AccessHash from both Entities/responder and resolver must be rejected (no BlockUser RPC).
+	blocker := &fakePMBlocker{}
+	env.pmpermit.SetTelegramBlocker(blocker)
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 0}, nil
+	})
+
+	mock := tgmock.NewRequire(t)
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9601, Out: true})
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(mock),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: env.store,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	zeroEntities := runtime.EntityContext{
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerID, AccessHash: 0},
+		},
+	}
+	for _, msgID := range []int{1, 2} {
+		if err := handler(ctx, runtime.WorkItem{
+			Class:    runtime.ClassA,
+			Peer:     peer,
+			Entities: zeroEntities,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: msgID, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+			},
+		}); err != nil {
+			t.Fatalf("zero-hash PM %d: %v", msgID, err)
+		}
+	}
+	if blocker.blockCalls != 0 {
+		t.Fatalf("expected 0 BlockUser calls for zero AccessHash, got %d", blocker.blockCalls)
+	}
+	rec, _, err := env.store.GetPMPeer(ctx, ownerID, peerID, 1001)
+	if err != nil || rec.Status != appstore.PMStatusBlocked || rec.TelegramBlockStatus != appstore.TGBlockFailed {
+		t.Fatalf("after zero AccessHash = (%+v, %v), want (blocked, block_failed)", rec, err)
+	}
+
+	// 2. Concurrent ClaimPMTelegramBlock: only 1 caller wins; FinishPMTelegramBlock with stale token is rejected.
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 880101}, nil
+	})
+	c1, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, peerID, 2000, "tok-1")
+	if err != nil || !c1 {
+		t.Fatalf("first ClaimPMTelegramBlock = (%v, %v), want (true, nil)", c1, err)
+	}
+	c2, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, peerID, 2001, "tok-2")
+	if err != nil || c2 {
+		t.Fatalf("concurrent ClaimPMTelegramBlock = (%v, %v), want (false, nil)", c2, err)
+	}
+	staleUpdated, err := env.store.FinishPMTelegramBlock(ctx, ownerID, peerID, "tok-wrong", appstore.TGBlockBlocked, 2002, "")
+	if err != nil || staleUpdated {
+		t.Fatalf("stale FinishPMTelegramBlock = (%v, %v), want (false, nil)", staleUpdated, err)
+	}
+
+	// 3. Replay after crash while block_pending completes BlockUser without incrementing warn_count.
+	const peerCrashID int64 = 8802
+	crashPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerCrashID}
+	crashEntities := runtime.EntityContext{
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerCrashID, AccessHash: 880201},
+		},
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerCrashID, 10, 1, 3000, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 1: %v", err)
+	}
+	stCrash, _, err := env.store.RecordPMWarning(ctx, ownerID, peerCrashID, 11, 1, 3001, appstore.DefaultPMPeerTTL)
+	if err != nil || stCrash.Status != appstore.PMStatusBlocked || stCrash.TelegramBlockStatus != appstore.TGBlockPending {
+		t.Fatalf("RecordPMWarning 2 = (%+v, %v), want (blocked, block_pending)", stCrash, err)
+	}
+	// Process "crashed" before BlockUser ran; replay of msgID=11 arrives on restart.
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     crashPeer,
+		Entities: crashEntities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 11, Out: false, PeerID: &tg.PeerUser{UserID: peerCrashID}, FromID: &tg.PeerUser{UserID: peerCrashID}, Message: "replay"},
+		},
+	}); err != nil {
+		t.Fatalf("replay after crash: %v", err)
+	}
+	if blocker.blockCalls != 1 {
+		t.Fatalf("expected 1 BlockUser call on crash replay, got %d", blocker.blockCalls)
+	}
+	recCrash, _, err := env.store.GetPMPeer(ctx, ownerID, peerCrashID, 3002)
+	if err != nil || recCrash.TelegramBlockStatus != appstore.TGBlockBlocked || recCrash.WarnCount != stCrash.WarnCount {
+		t.Fatalf("after crash replay = (%+v, %v), want (telegram_blocked, warn_count=%d)", recCrash, err, stCrash.WarnCount)
+	}
+
+	// 4. Unblock RPC succeeds but CompletePMUnblock fails -> MarkPMUnblockPersistFailed keeps unblock_pending
+	// and allows explicit .pmpermit unblock recovery.
+	if _, err := env.store.BeginPMUnblock(ctx, ownerID, peerCrashID, 3010); err != nil {
+		t.Fatalf("BeginPMUnblock: %v", err)
+	}
+	if err := env.store.MarkPMUnblockPersistFailed(ctx, ownerID, peerCrashID, 3011); err != nil {
+		t.Fatalf("MarkPMUnblockPersistFailed: %v", err)
+	}
+	// Verify unblock-specific resolver is used when normal resolver fails.
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, _ int64) (tg.InputPeerClass, error) {
+		return nil, errors.New("not in normal cache")
+	})
+	env.pmpermit.SetBlockedUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 880201}, nil
+	})
+	blocker.unblockErr = tgerr.New(400, "USER_NOT_BLOCKED")
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9602, Out: true})
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: crashEntities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 30, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 8802"},
+		},
+	}); err != nil {
+		t.Fatalf("recovery .pmpermit unblock: %v", err)
+	}
+	recCrash, _, err = env.store.GetPMPeer(ctx, ownerID, peerCrashID, 3012)
+	if err != nil || recCrash.Status != appstore.PMStatusPending || recCrash.TelegramBlockStatus != appstore.TGBlockNotRequested {
+		t.Fatalf("after unblock recovery = (%+v, %v), want (pending, not_requested)", recCrash, err)
+	}
+}
+
 type failingProvenanceStore struct {
 	recordErr error
 	lookupErr error

@@ -214,46 +214,70 @@ func (lc *liveComposition) onAuthenticated(ctx context.Context, userID int64, _ 
 		if tgClient, ok := api.(*tg.Client); ok {
 			lc.p3.PMPermit.SetTelegramBlocker(builtin.TGClientBlocker{API: tgClient})
 		}
-		if resolvePeer != nil || lc.peerStore != nil {
-			lc.p3.PMPermit.SetUserPeerResolver(func(ctx context.Context, userID int64) (tg.InputPeerClass, error) {
-				var resolveErr error
-				if resolvePeer != nil {
-					ip, err := resolvePeer(ctx, runtime.WorkItem{
-						Peer: runtime.PeerKey{Kind: runtime.PeerUser, ID: userID},
-					})
-					if err == nil && ip != nil {
-						return ip, nil
+		resolveNormalUser := func(ctx context.Context, userID int64) (tg.InputPeerClass, error) {
+			var resolveErr error
+			if resolvePeer != nil {
+				ip, err := resolvePeer(ctx, runtime.WorkItem{
+					Peer: runtime.PeerKey{Kind: runtime.PeerUser, ID: userID},
+				})
+				if err == nil {
+					if up, ok := ip.(*tg.InputPeerUser); ok && up != nil && up.UserID == userID && up.AccessHash != 0 {
+						return up, nil
 					}
+				} else {
 					resolveErr = err
 				}
-				if lc.peerStore != nil {
-					if val, ok, err := lc.peerStore.Find(ctx, peers.Key{Prefix: "users_", ID: userID}); err == nil && ok {
-						return &tg.InputPeerUser{UserID: userID, AccessHash: val.AccessHash}, nil
-					}
+			}
+			if lc.peerStore != nil {
+				if val, ok, err := lc.peerStore.Find(ctx, peers.Key{Prefix: "users_", ID: userID}); err == nil && ok && val.AccessHash != 0 {
+					return &tg.InputPeerUser{UserID: userID, AccessHash: val.AccessHash}, nil
 				}
-				if tgClient, ok := api.(*tg.Client); ok {
-					if blocked, bErr := tgClient.ContactsGetBlocked(ctx, &tg.ContactsGetBlockedRequest{Limit: 100}); bErr == nil {
-						var users []tg.UserClass
-						switch v := blocked.(type) {
-						case *tg.ContactsBlocked:
-							users = v.Users
-						case *tg.ContactsBlockedSlice:
-							users = v.Users
-						}
-						for _, uc := range users {
-							if u, ok := uc.(*tg.User); ok && u.ID == userID && u.AccessHash != 0 {
-								if lc.peerStore != nil {
-									_ = lc.peerStore.Save(ctx, peers.Key{Prefix: "users_", ID: u.ID}, peers.Value{AccessHash: u.AccessHash})
-								}
-								return &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
+			}
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			return nil, fmt.Errorf("peer %d not found with valid access_hash in PeersManager or peerstore", userID)
+		}
+		if resolvePeer != nil || lc.peerStore != nil {
+			lc.p3.PMPermit.SetUserPeerResolver(resolveNormalUser)
+		}
+		if tgClient, ok := api.(*tg.Client); ok {
+			lc.p3.PMPermit.SetBlockedUserPeerResolver(func(ctx context.Context, userID int64) (tg.InputPeerClass, error) {
+				if ip, err := resolveNormalUser(ctx, userID); err == nil {
+					return ip, nil
+				}
+				const pageLimit = 100
+				for offset := 0; offset < 1000; offset += pageLimit {
+					blocked, bErr := tgClient.ContactsGetBlocked(ctx, &tg.ContactsGetBlockedRequest{
+						Offset: offset,
+						Limit:  pageLimit,
+					})
+					if bErr != nil {
+						return nil, bErr
+					}
+					var users []tg.UserClass
+					var pageLen int
+					switch v := blocked.(type) {
+					case *tg.ContactsBlocked:
+						users = v.Users
+						pageLen = len(v.Blocked)
+					case *tg.ContactsBlockedSlice:
+						users = v.Users
+						pageLen = len(v.Blocked)
+					}
+					for _, uc := range users {
+						if u, ok := uc.(*tg.User); ok && u.ID == userID && u.AccessHash != 0 {
+							if lc.peerStore != nil {
+								_ = lc.peerStore.Save(ctx, peers.Key{Prefix: "users_", ID: u.ID}, peers.Value{AccessHash: u.AccessHash})
 							}
+							return &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
 						}
 					}
+					if pageLen < pageLimit {
+						break
+					}
 				}
-				if resolveErr != nil {
-					return nil, resolveErr
-				}
-				return nil, fmt.Errorf("peer %d not found in PeersManager or peerstore", userID)
+				return nil, fmt.Errorf("blocked peer %d not found with valid access_hash", userID)
 			})
 		}
 	}

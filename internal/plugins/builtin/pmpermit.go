@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/tg"
@@ -35,7 +36,10 @@ type PMPermitStore interface {
 	RecordPMWarning(ctx context.Context, ownerUserID, peerID int64, msgID, maxWarns int, nowUnix int64, ttl time.Duration) (appstore.PMPeerState, bool, error)
 	MarkPMWarningSent(ctx context.Context, ownerUserID, peerID int64, msgID int, nowUnix int64) error
 	SetPMTelegramBlockStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.TelegramBlockStatus, updatedAt int64, safeErr string) error
+	ClaimPMTelegramBlock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (bool, error)
+	FinishPMTelegramBlock(ctx context.Context, ownerUserID, peerID int64, claimToken string, nextStatus appstore.TelegramBlockStatus, updatedAt int64, safeErr string) (bool, error)
 	BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64) (appstore.PMPeerState, error)
+	MarkPMUnblockPersistFailed(ctx context.Context, ownerUserID, peerID, nowUnix int64) error
 	CompletePMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64) error
 }
 
@@ -71,13 +75,15 @@ func (b TGClientBlocker) UnblockUser(ctx context.Context, peer tg.InputPeerClass
 
 // PMPermitController coordinates PM Permit commands and incoming private-message checks.
 type PMPermitController struct {
-	reg         *plugins.Registry
-	store       PMPermitStore
-	policyStore runtime.PolicyStore
-	blocker     PMTelegramBlocker
-	resolveUser func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
-	nowFn       func() time.Time
-	logger      *zap.Logger
+	reg                *plugins.Registry
+	store              PMPermitStore
+	policyStore        runtime.PolicyStore
+	blocker            PMTelegramBlocker
+	resolveUser        func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
+	resolveBlockedUser func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
+	claimSeq           atomic.Uint64
+	nowFn              func() time.Time
+	logger             *zap.Logger
 }
 
 // SetTelegramBlocker configures the Telegram-side block/unblock RPC adapter.
@@ -91,6 +97,14 @@ func (p *PMPermitController) SetTelegramBlocker(b PMTelegramBlocker) {
 func (p *PMPermitController) SetUserPeerResolver(fn func(ctx context.Context, userID int64) (tg.InputPeerClass, error)) {
 	if p != nil {
 		p.resolveUser = fn
+	}
+}
+
+// SetBlockedUserPeerResolver configures an unblock-specific InputPeer resolver
+// (e.g. falling back to Telegram contacts.getBlocked when cache misses).
+func (p *PMPermitController) SetBlockedUserPeerResolver(fn func(ctx context.Context, userID int64) (tg.InputPeerClass, error)) {
+	if p != nil {
+		p.resolveBlockedUser = fn
 	}
 }
 
@@ -410,16 +424,16 @@ func (p *PMPermitController) CheckIncomingPM(
 	case appstore.PMStatusApproved:
 		return true, nil
 	case appstore.PMStatusBlocked:
-		// Locally suppressed peer: if Telegram block is pending (newly reached threshold)
-		// and not a replay, attempt Telegram contacts.block. Local suppression remains
-		// active regardless of RPC outcome.
-		if st.TelegramBlockStatus == appstore.TGBlockPending && !replayed && p.blocker != nil {
+		// Locally suppressed peer: if Telegram block is pending (newly reached threshold
+		// or replay after crash), atomically claim and attempt Telegram contacts.block.
+		// Local suppression remains active regardless of RPC outcome.
+		if st.TelegramBlockStatus == appstore.TGBlockPending && p.blocker != nil {
 			var resolvedPeer tg.InputPeerClass
 			if getResponder != nil {
 				if resp, rErr := getResponder(); rErr == nil && resp != nil {
 					if ipProvider, ok := resp.(interface{ InputPeer() tg.InputPeerClass }); ok {
-						if up, ok := ipProvider.InputPeer().(*tg.InputPeerUser); ok && up != nil && up.UserID == senderID {
-							resolvedPeer = up
+						if validPeer, vErr := validateInputPeerUser(ipProvider.InputPeer(), senderID); vErr == nil {
+							resolvedPeer = validPeer
 						}
 					}
 				}
@@ -543,6 +557,23 @@ func resolveTargetPeerID(c *runtime.CommandContext, args []string) (int64, strin
 	return 0, "Target user ID required."
 }
 
+func validateInputPeerUser(peer tg.InputPeerClass, expectedUserID int64) (*tg.InputPeerUser, error) {
+	if expectedUserID <= 0 {
+		return nil, errors.New("pmpermit: invalid user id")
+	}
+	userPeer, ok := peer.(*tg.InputPeerUser)
+	if !ok || userPeer == nil {
+		return nil, errors.New("pmpermit: resolved peer is not a valid InputPeerUser")
+	}
+	if userPeer.UserID != expectedUserID {
+		return nil, errors.New("pmpermit: resolved peer user_id mismatch")
+	}
+	if userPeer.AccessHash == 0 {
+		return nil, errors.New("pmpermit: resolved peer access_hash must be non-zero")
+	}
+	return userPeer, nil
+}
+
 func (p *PMPermitController) resolveUserInputPeer(ctx context.Context, userID int64) (tg.InputPeerClass, error) {
 	if userID <= 0 {
 		return nil, errors.New("pmpermit: invalid user id")
@@ -554,11 +585,21 @@ func (p *PMPermitController) resolveUserInputPeer(ctx context.Context, userID in
 	if err != nil {
 		return nil, err
 	}
-	userPeer, ok := resolved.(*tg.InputPeerUser)
-	if !ok || userPeer == nil || userPeer.UserID != userID {
-		return nil, errors.New("pmpermit: resolved peer is not a valid InputPeerUser")
+	return validateInputPeerUser(resolved, userID)
+}
+
+func (p *PMPermitController) resolveBlockedUserInputPeer(ctx context.Context, userID int64) (tg.InputPeerClass, error) {
+	if p.resolveBlockedUser != nil {
+		resolved, err := p.resolveBlockedUser(ctx, userID)
+		if err == nil {
+			if validPeer, vErr := validateInputPeerUser(resolved, userID); vErr == nil {
+				return validPeer, nil
+			}
+		} else if p.resolveUser == nil {
+			return nil, err
+		}
 	}
-	return userPeer, nil
+	return p.resolveUserInputPeer(ctx, userID)
 }
 
 func (p *PMPermitController) executeTelegramBlock(ctx context.Context, selfID, peerID, nowUnix int64) (bool, string) {
@@ -566,31 +607,56 @@ func (p *PMPermitController) executeTelegramBlock(ctx context.Context, selfID, p
 }
 
 func (p *PMPermitController) executeTelegramBlockWithPeer(ctx context.Context, selfID, peerID, nowUnix int64, inputPeer tg.InputPeerClass) (bool, string) {
-	var err error
-	if inputPeer == nil {
-		inputPeer, err = p.resolveUserInputPeer(ctx, peerID)
+	claimToken := fmt.Sprintf("%d-%d", nowUnix, p.claimSeq.Add(1))
+	claimed, err := p.store.ClaimPMTelegramBlock(ctx, selfID, peerID, nowUnix, claimToken)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("pmpermit telegram block claim failed", zap.Int64("peer_id", peerID), zap.Error(err))
+		}
+		return false, "claim_failed"
+	}
+	if !claimed {
+		return false, "already_claimed"
+	}
+
+	var validPeer *tg.InputPeerUser
+	if inputPeer != nil {
+		validPeer, err = validateInputPeerUser(inputPeer, peerID)
+	} else {
+		var resolved tg.InputPeerClass
+		resolved, err = p.resolveUserInputPeer(ctx, peerID)
+		if err == nil {
+			validPeer, err = validateInputPeerUser(resolved, peerID)
+		}
 	}
 	if err != nil {
 		safeErr := sanitizeTGError(err)
-		_ = p.store.SetPMTelegramBlockStatus(ctx, selfID, peerID, appstore.TGBlockFailed, nowUnix, safeErr)
+		_, _ = p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr)
 		if p.logger != nil {
 			p.logger.Warn("pmpermit telegram block peer resolve failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err))
 		}
 		return false, safeErr
 	}
-	if err := p.blocker.BlockUser(ctx, inputPeer); err != nil {
+	if err := p.blocker.BlockUser(ctx, validPeer); err != nil {
 		safeErr := sanitizeTGError(err)
-		_ = p.store.SetPMTelegramBlockStatus(ctx, selfID, peerID, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr)
+		_, _ = p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockFailed, p.nowFn().Unix(), safeErr)
 		if p.logger != nil {
 			p.logger.Warn("pmpermit telegram block failed", zap.Int64("peer_id", peerID), zap.String("err", safeErr))
 		}
 		return false, safeErr
 	}
-	if err := p.store.SetPMTelegramBlockStatus(ctx, selfID, peerID, appstore.TGBlockBlocked, p.nowFn().Unix(), ""); err != nil {
+	updated, err := p.store.FinishPMTelegramBlock(ctx, selfID, peerID, claimToken, appstore.TGBlockBlocked, p.nowFn().Unix(), "")
+	if err != nil {
 		if p.logger != nil {
 			p.logger.Warn("pmpermit telegram block succeeded but persist failed", zap.Int64("peer_id", peerID), zap.Error(err))
 		}
 		return false, "persist_failed"
+	}
+	if !updated {
+		if p.logger != nil {
+			p.logger.Warn("pmpermit telegram block completion skipped due to state transition", zap.Int64("peer_id", peerID))
+		}
+		return false, "stale_claim"
 	}
 	if p.logger != nil {
 		p.logger.Info("pmpermit telegram block confirmed", zap.Int64("peer_id", peerID))
@@ -605,7 +671,7 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 	}
 	if _, err := p.store.BeginPMUnblock(c.Ctx, c.SelfID, targetID, nowUnix); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Peer %d is not locally blocked.", targetID))
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Peer %d is not locally blocked (or unblock is already in progress).", targetID))
 			return rErr
 		}
 		return p.replyStoreError(c, "begin unblock", err)
@@ -613,14 +679,14 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 	var inputPeer tg.InputPeerClass
 	if c.Peer.Kind == runtime.PeerUser && c.Peer.ID == targetID {
 		if ipProvider, ok := c.Responder.(interface{ InputPeer() tg.InputPeerClass }); ok {
-			if up, ok := ipProvider.InputPeer().(*tg.InputPeerUser); ok && up != nil && up.UserID == targetID {
-				inputPeer = up
+			if validPeer, vErr := validateInputPeerUser(ipProvider.InputPeer(), targetID); vErr == nil {
+				inputPeer = validPeer
 			}
 		}
 	}
 	var err error
 	if inputPeer == nil {
-		inputPeer, err = p.resolveUserInputPeer(c.Ctx, targetID)
+		inputPeer, err = p.resolveBlockedUserInputPeer(c.Ctx, targetID)
 	}
 	if err != nil {
 		safeErr := sanitizeTGError(err)
@@ -641,7 +707,12 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 		return rErr
 	}
 	if err := p.store.CompletePMUnblock(c.Ctx, c.SelfID, targetID, p.nowFn().Unix()); err != nil {
-		return p.replyStoreError(c, "complete unblock", err)
+		_ = p.store.MarkPMUnblockPersistFailed(c.Ctx, c.SelfID, targetID, p.nowFn().Unix())
+		if p.logger != nil {
+			p.logger.Warn("pmpermit telegram unblock succeeded but complete persist failed", zap.Int64("peer_id", targetID), zap.Error(err))
+		}
+		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Telegram unblock was sent for peer %d, but saving local reset failed; run .pmpermit unblock %d again to reconcile.", targetID, targetID))
+		return rErr
 	}
 	_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Unblocked peer %d on Telegram and reset local PM Permit status to pending.", targetID))
 	return rErr
