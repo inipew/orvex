@@ -2143,7 +2143,16 @@ func TestPMPermitCP1ToCP4SafetyAndRecovery(t *testing.T) {
 	if <-aDone {
 		t.Fatalf("stale Unblock A must not overwrite B's unblock_pending state")
 	}
-	recRace, _, err := env.store.GetPMPeer(ctx, ownerID, peerRaceID, 4051)
+	if updated, err := env.store.FailPMUnblock(ctx, ownerID, peerRaceID, "tok-A", 4051, "stale_error"); err != nil || updated {
+		t.Fatalf("stale FailPMUnblock = (%v, %v), want (false, nil)", updated, err)
+	}
+	if marked, err := env.store.MarkPMUnblockPersistFailed(ctx, ownerID, peerRaceID, "tok-A", 4052); err != nil || marked {
+		t.Fatalf("stale MarkPMUnblockPersistFailed = (%v, %v), want (false, nil)", marked, err)
+	}
+	if completed, err := env.store.CompletePMUnblock(ctx, ownerID, peerRaceID, "tok-A", 4053); err != nil || completed {
+		t.Fatalf("stale CompletePMUnblock = (%v, %v), want (false, nil)", completed, err)
+	}
+	recRace, _, err := env.store.GetPMPeer(ctx, ownerID, peerRaceID, 4054)
 	if err != nil || recRace.Status != appstore.PMStatusBlocked || recRace.TelegramBlockStatus != appstore.TGUnblockPending {
 		t.Fatalf("state after stale A failure = (%+v, %v), want (blocked, unblock_pending)", recRace, err)
 	}
