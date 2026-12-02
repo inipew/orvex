@@ -2619,13 +2619,15 @@ func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
 	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 42, 1, 6200, appstore.DefaultPMPeerTTL); err != nil {
 		t.Fatalf("RecordPMWarning staleNoReset 3: %v", err)
 	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 43, 1, 6201, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleNoReset 4: %v", err)
+	}
 	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, staleNoResetPeerID, 6210, "b-ambiguous"); err != nil || !claimed {
 		t.Fatalf("ClaimPMTelegramBlock(ambiguous) = (%v, %v)", claimed, err)
 	}
 	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9820, Out: true})
 	blocker.unblockErr = nil
 	beforeUnblockCalls := blocker.unblockCalls
-	stalePeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: staleNoResetPeerID}
 	staleEntities := runtime.EntityContext{Users: []tg.UserClass{&tg.User{ID: ownerID, AccessHash: 1}, &tg.User{ID: staleNoResetPeerID, AccessHash: 996201}}}
 	if err := handler(ctx, runtime.WorkItem{
 		Class:    runtime.ClassA,
@@ -2638,7 +2640,6 @@ func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
 	if blocker.unblockCalls != beforeUnblockCalls+1 {
 		t.Fatalf("AT-29 UnblockUser calls = %d, want %d", blocker.unblockCalls, beforeUnblockCalls+1)
 	}
-	_ = stalePeer
 }
 
 type failingProvenanceStore struct {
