@@ -37,7 +37,7 @@ Auto-approve MUST NOT trigger on:
 
 **Effects:**
 - Persist peer status as `approved`, reset `warn_count = 0`, clear local suppression, and do not send an extra notification to the peer.
-- Persist-first and idempotent across update replays.
+- Persist-first and idempotent across update replays. If the approval write fails, propagate the storage error through the Class A update path; do not acknowledge/advance the update as if approval succeeded, so the same update can be replayed safely.
 - Configurable via `.pmpermit autoapprove on|off` (default `on`); manual `.pmpermit approve` / `.a` remains supported.
 - Auto-approval is an application-level approval only. It does not create Telegram contacts, change Telegram privacy settings, or send a notification.
 - Replayed outgoing updates must be idempotent: an already-approved peer remains approved, counters stay reset, and no additional RPC is sent.
@@ -57,7 +57,7 @@ Lifecycle states:
 - `suppressed` stops further warning replies, command execution, and AFK replies from that peer locally and persists across restarts.
 - `suppressed` **never** calls Telegram `contacts.block`; the peer can still send Telegram messages to the account. In persistence this remains the legacy `blocked` status; all user-facing status/help/output must call it `suppressed` or `local suppression`.
 - `.pmpermit block` may remain only as a compatibility alias if it already exists; it must clearly report local suppression and must never imply a Telegram block. Do not add a new Telegram block operation under this command.
-- `.pmpermit reset <user>` sets an existing peer back to `pending` (or removes the local row if that is the existing repository's safe reset contract), resets `warn_count` and warning replay markers, and never silently approves. Resetting an unknown peer is a harmless no-op with an explicit result.
+- `.pmpermit reset <user>` sets an existing peer deterministically back to `pending`, resets `warn_count`, `last_warn_msg_id`, and `last_warn_sent`, and refreshes the pending TTL; it never silently approves or deletes unrelated state. Resetting an unknown peer is a harmless no-op with an explicit result.
 - `.pmpermit list` is bounded/paginated (maximum 50 rows per response), displays canonical numeric peer IDs and local status only, and does not dump access hashes or unbounded peer data. Resolve a command's `<user>` argument to a canonical `PeerUser` ID before persistence; reject self-chat, non-user peers, unresolved/ambiguous identities, and invalid IDs. Usernames may be resolver input only, never a persistence key.
 
 ---
@@ -112,7 +112,7 @@ Incoming Telegram update
                                                  |         (LastWarnSent replay guard)
                                                  +-- Yes -> Persist local suppression
 
-Warning-count contract: preserve the existing Phase 3 rule exactly — at most `max_warns` warnings are issued; the next distinct unapproved incoming message transitions the peer to local suppression. Duplicate update replay must not consume another warning slot or duplicate a warning RPC. A warning RPC failure must remain distinguishable from a successfully delivered warning; do not describe a warning as delivered merely because its counter was reserved.
+Warning-count/replay contract: preserve the existing Phase 3 rule exactly — at most `max_warns` warning slots are reserved for distinct unapproved incoming messages; the next distinct message transitions the peer to local suppression. `LastWarnSent` records whether the warning RPC completed successfully; a reserved slot is not proof of delivery. If the warning RPC or `MarkPMWarningSent` persistence fails, propagate the error through the Class A update path so the failing update is not acknowledged/advanced and no later update passes it. On restart/replay, the same message ID must reuse its reserved slot; if `LastWarnSent` is false, retry that warning RPC, and if true, suppress the duplicate RPC. Preserve the documented at-least-once RPC bias: if Telegram accepted the warning but persisting `LastWarnSent` failed, replay can duplicate the warning. Do not claim universal exactly-once delivery.
 ```
 
 ---
@@ -136,4 +136,4 @@ Warning-count contract: preserve the existing Phase 3 rule exactly — at most `
 3. `.pmpermit status`, bounded `.pmpermit list`, `.pmpermit reset <user>`, and suppression outputs clearly distinguish local suppression (`suppressed`) from Telegram account blocking; legacy stored `blocked` rows remain compatible and are never sent to Telegram block RPC.
 4. `PeerChat` and `PeerChannel` messages never enter PMPermit state or warning logic.
 5. AFK auto-clear remains silent by default on normal outgoing owner messages (and does not trigger on edits or incoming messages); if `.afk notify on` is enabled, there is at most one best-effort attempt in the triggering `PeerUser`/`PeerChat` (none for `PeerChannel`) per active → inactive transition, with no retry or background goroutine. Send failure never restores AFK.
-6. All existing `LastWarnSent` replay-idempotency, fail-closed storage, and race tests continue passing.
+6. All existing `LastWarnSent` replay-idempotency, fail-closed storage, and race tests continue passing, including RPC failure/replay, marker-persistence failure, and duplicate suppression after a persisted sent marker.
