@@ -21,6 +21,8 @@ import (
 
 const defaultPMWarningMessage = "This account uses PM Permit. Please wait for approval."
 
+const defaultPMFinalBlockNotice = "Pemberitahuan Pemblokiran\n\nAnda telah mengirim pesan berulang kali tanpa persetujuan dan melewati batas peringatan PMPermit.\n\nAktivitas ini dianggap sebagai spam. Oleh karena itu, akun Anda akan saya blokir melalui Telegram.\n\nPesan ini merupakan pemberitahuan terakhir."
+
 // PMPermitStore is the narrow persistence contract required by the PM Permit
 // plugin (implemented by appstore.SQLiteStore).
 type PMPermitStore interface {
@@ -38,6 +40,8 @@ type PMPermitStore interface {
 	SetPMTelegramBlockStatus(ctx context.Context, ownerUserID, peerID int64, status appstore.TelegramBlockStatus, updatedAt int64, safeErr string) error
 	ClaimPMTelegramBlock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (bool, error)
 	FinishPMTelegramBlock(ctx context.Context, ownerUserID, peerID int64, claimToken string, nextStatus appstore.TelegramBlockStatus, updatedAt int64, safeErr string) (bool, error)
+	ClaimPMBlockNotice(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (bool, error)
+	FinishPMBlockNotice(ctx context.Context, ownerUserID, peerID int64, claimToken string, nextStatus appstore.BlockNoticeStatus, updatedAt int64, safeErr string) (bool, error)
 	BeginPMUnblock(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (appstore.PMPeerState, error)
 	FailPMUnblock(ctx context.Context, ownerUserID, peerID int64, claimToken string, updatedAt int64, safeErr string) (bool, error)
 	MarkPMUnblockPersistFailed(ctx context.Context, ownerUserID, peerID int64, claimToken string, nowUnix int64) (bool, error)
@@ -80,6 +84,8 @@ type PMPermitController struct {
 	store              PMPermitStore
 	policyStore        runtime.PolicyStore
 	blocker            PMTelegramBlocker
+	noticeAPI          runtime.TGResponderAPI
+	onNoticeSent       func(peer runtime.PeerKey, msgID int)
 	resolveUser        func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
 	resolveBlockedUser func(ctx context.Context, userID int64) (tg.InputPeerClass, error)
 	claimSeq           atomic.Uint64
@@ -91,6 +97,17 @@ type PMPermitController struct {
 func (p *PMPermitController) SetTelegramBlocker(b PMTelegramBlocker) {
 	if p != nil {
 		p.blocker = b
+	}
+}
+
+// SetNoticeAPI configures the TGResponderAPI and optional OnSent provenance hook
+// used to send final block notices during explicit .pmpermit retry invocations.
+func (p *PMPermitController) SetNoticeAPI(api runtime.TGResponderAPI, onSent ...func(peer runtime.PeerKey, msgID int)) {
+	if p != nil {
+		p.noticeAPI = api
+		if len(onSent) > 0 && onSent[0] != nil {
+			p.onNoticeSent = onSent[0]
+		}
 	}
 }
 
@@ -304,7 +321,11 @@ func (p *PMPermitController) handleCommand(c *runtime.CommandContext) error {
 			if tgStatus == "" {
 				tgStatus = appstore.TGBlockNotRequested
 			}
-			fmt.Fprintf(&b, "\n- %d: local=%s, tg=%s (warns=%d)", peer.PeerID, formatPMStatus(peer.Status), tgStatus, peer.WarnCount)
+			if peer.BlockNoticeStatus != "" && peer.BlockNoticeStatus != appstore.BlockNoticeNotRequired {
+				fmt.Fprintf(&b, "\n- %d: local=%s, notice=%s, tg=%s (warns=%d)", peer.PeerID, formatPMStatus(peer.Status), peer.BlockNoticeStatus, tgStatus, peer.WarnCount)
+			} else {
+				fmt.Fprintf(&b, "\n- %d: local=%s, tg=%s (warns=%d)", peer.PeerID, formatPMStatus(peer.Status), tgStatus, peer.WarnCount)
+			}
 		}
 		if hasMore {
 			fmt.Fprintf(&b, "\nUse .pmpermit list %d for the next page.", page+1)
@@ -425,9 +446,32 @@ func (p *PMPermitController) CheckIncomingPM(
 	case appstore.PMStatusApproved:
 		return true, nil
 	case appstore.PMStatusBlocked:
-		// Locally suppressed peer: if Telegram block is pending (newly reached threshold
-		// or replay after crash), atomically claim and attempt Telegram contacts.block.
-		// Local suppression remains active regardless of RPC outcome.
+		// Locally suppressed peer: enforce Final Notice -> Persist notice_sent -> Telegram contacts.block.
+		// If notice fails, hold Telegram block until .pmpermit retry succeeds.
+		if st.BlockNoticeStatus == appstore.BlockNoticePending {
+			sent := p.executeFinalBlockNotice(ctx, selfID, senderID, nowUnix, func(nCtx context.Context, text string) error {
+				if getResponder == nil {
+					return errors.New("pmpermit: nil responder getter")
+				}
+				resp, rErr := getResponder()
+				if rErr != nil {
+					return rErr
+				}
+				if resp == nil {
+					return errors.New("pmpermit: nil responder")
+				}
+				_, sErr := resp.Reply(nCtx, text)
+				return sErr
+			})
+			if !sent {
+				return false, nil
+			}
+			st.BlockNoticeStatus = appstore.BlockNoticeSent
+		}
+		if st.BlockNoticeStatus == appstore.BlockNoticeFailed {
+			// Hold Telegram block until explicit .pmpermit retry sends the final notice.
+			return false, nil
+		}
 		if st.TelegramBlockStatus == appstore.TGBlockPending && p.blocker != nil {
 			var resolvedPeer tg.InputPeerClass
 			if getResponder != nil {
@@ -755,6 +799,36 @@ func (p *PMPermitController) handleUnblockCommand(c *runtime.CommandContext, tar
 	return rErr
 }
 
+func (p *PMPermitController) executeFinalBlockNotice(ctx context.Context, selfID, peerID, nowUnix int64, sendNotice func(context.Context, string) error) bool {
+	claimToken := fmt.Sprintf("notice-%d-%d", nowUnix, p.claimSeq.Add(1))
+	claimed, err := p.store.ClaimPMBlockNotice(ctx, selfID, peerID, nowUnix, claimToken)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("pmpermit final block notice claim failed", zap.Int64("peer_id", peerID), zap.Error(err))
+		}
+		return false
+	}
+	if !claimed {
+		return false
+	}
+	if err := sendNotice(ctx, defaultPMFinalBlockNotice); err != nil {
+		safeErr := sanitizeTGError(err)
+		_, _ = p.store.FinishPMBlockNotice(ctx, selfID, peerID, claimToken, appstore.BlockNoticeFailed, p.nowFn().Unix(), safeErr)
+		if p.logger != nil {
+			p.logger.Warn("pmpermit final block notice send failed", zap.Int64("peer_id", peerID), zap.String("err_category", safeErr), zap.Error(err))
+		}
+		return false
+	}
+	updated, err := p.store.FinishPMBlockNotice(ctx, selfID, peerID, claimToken, appstore.BlockNoticeSent, p.nowFn().Unix(), "")
+	if err != nil || !updated {
+		if p.logger != nil {
+			p.logger.Warn("pmpermit final block notice sent but persist failed", zap.Int64("peer_id", peerID), zap.Bool("updated", updated), zap.Error(err))
+		}
+		return false
+	}
+	return true
+}
+
 func (p *PMPermitController) handleRetryCommand(c *runtime.CommandContext, targetID, nowUnix int64) error {
 	if p.blocker == nil {
 		_, rErr := c.Responder.EditOrReply(c.Ctx, "Telegram block is not configured.")
@@ -768,9 +842,41 @@ func (p *PMPermitController) handleRetryCommand(c *runtime.CommandContext, targe
 		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Peer %d is not locally blocked.", targetID))
 		return rErr
 	}
-	if st.TelegramBlockStatus != appstore.TGBlockFailed && st.TelegramBlockStatus != appstore.TGBlockPending {
-		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Peer %d has Telegram status %s; nothing to retry.", targetID, st.TelegramBlockStatus))
+	needNotice := st.BlockNoticeStatus == appstore.BlockNoticeFailed || st.BlockNoticeStatus == appstore.BlockNoticePending
+	needBlock := st.TelegramBlockStatus == appstore.TGBlockFailed || st.TelegramBlockStatus == appstore.TGBlockPending
+	if !needNotice && !needBlock {
+		_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Peer %d has notice=%s, tg=%s; nothing to retry.", targetID, st.BlockNoticeStatus, st.TelegramBlockStatus))
 		return rErr
+	}
+	if needNotice {
+		sent := p.executeFinalBlockNotice(c.Ctx, c.SelfID, targetID, nowUnix, func(nCtx context.Context, text string) error {
+			if c.Peer.Kind == runtime.PeerUser && c.Peer.ID == targetID {
+				_, sErr := c.Responder.Reply(nCtx, text)
+				return sErr
+			}
+			if p.noticeAPI == nil {
+				return errors.New("pmpermit: notice API not configured")
+			}
+			inputPeer, rErr := p.resolveUserInputPeer(nCtx, targetID)
+			if rErr != nil {
+				return rErr
+			}
+			resp, rErr := runtime.NewTGResponder(runtime.TGResponderConfig{
+				API:       p.noticeAPI,
+				InputPeer: inputPeer,
+				Peer:      runtime.PeerKey{Kind: runtime.PeerUser, ID: targetID},
+				OnSent:    p.onNoticeSent,
+			})
+			if rErr != nil {
+				return rErr
+			}
+			_, sErr := resp.Reply(nCtx, text)
+			return sErr
+		})
+		if !sent {
+			_, rErr := c.Responder.EditOrReply(c.Ctx, fmt.Sprintf("Final block notice retry failed for peer %d; Telegram block held and local suppression remains active.", targetID))
+			return rErr
+		}
 	}
 	okBlock, safeErr := p.executeTelegramBlock(c.Ctx, c.SelfID, targetID, nowUnix)
 	if !okBlock {

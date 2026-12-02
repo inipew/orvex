@@ -218,7 +218,7 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 	// 3) Stranger msg 3 -> PM Permit Warning 3/3
 	// 4) Stranger msg 4 -> local blocked (silently suppressed: NO RPC)
 	// 5) Sudo msg -> bypasses PM Permit, receives AFK reply
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		mock.ExpectFunc(func(b bin.Encoder) {
 			req, ok := b.(*tg.MessagesSendMessageRequest)
 			if !ok {
@@ -288,13 +288,13 @@ func TestPMPermitAndOrchestratorOrdering(t *testing.T) {
 
 	// 4th message transitions to local blocked and is silently suppressed.
 	sendMsg(strangerID, "hi 4", false)
-	if len(sentReplies) != 3 {
-		t.Fatalf("blocked peer must be silently suppressed, got %v", sentReplies)
+	if len(sentReplies) != 4 || !strings.Contains(sentReplies[3], "Pemberitahuan Pemblokiran") {
+		t.Fatalf("expected 3 warnings + 1 final block notice, got %v", sentReplies)
 	}
 
 	// Sudo user bypasses PM Permit and receives AFK reply.
 	sendMsg(sudoID, "hey sudo", false)
-	if len(sentReplies) != 4 || !strings.Contains(sentReplies[3], "away") {
+	if len(sentReplies) != 5 || !strings.Contains(sentReplies[4], "away") {
 		t.Fatalf("expected AFK reply for sudo user, got %v", sentReplies)
 	}
 
@@ -1738,8 +1738,9 @@ func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
 	})
 
 	mock := tgmock.NewRequire(t)
-	// 1st incoming PM (max_warns=1) sends warning 1; 2nd incoming PM reaches threshold -> blocked + block_pending -> BlockUser.
+	// 1st incoming PM (max_warns=1) sends warning 1; 2nd incoming PM reaches threshold -> final notice -> blocked + block_pending -> BlockUser.
 	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9100, Out: true})
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9106, Out: true})
 	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
 		SelfID:     ownerID,
 		Prefixes:   []string{"."},
@@ -1913,8 +1914,8 @@ func TestPMPermitTelegramBlockRetryUnblockAndIdempotency(t *testing.T) {
 		t.Fatalf("expected no BlockUser RPC when peer resolution fails, got %d -> %d", prevCalls, blocker.blockCalls)
 	}
 	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1005)
-	if err != nil || rec.Status != appstore.PMStatusBlocked || rec.TelegramBlockStatus != appstore.TGBlockFailed {
-		t.Fatalf("after unresolvable block = (%+v, %v), want (blocked, block_failed)", rec, err)
+	if err != nil || rec.Status != appstore.PMStatusBlocked || rec.BlockNoticeStatus != appstore.BlockNoticeFailed || rec.TelegramBlockStatus != appstore.TGBlockPending {
+		t.Fatalf("after unresolvable block = (%+v, %v), want (blocked, notice_failed, block_pending)", rec, err)
 	}
 
 	// PB-8: manual .pmpermit approve on a blocked peer must be rejected.
@@ -1978,6 +1979,8 @@ func TestPMPermitCP1ToCP4SafetyAndRecovery(t *testing.T) {
 
 	mock := tgmock.NewRequire(t)
 	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9601, Out: true})
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9603, Out: true}) // final notice for peer 8801
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9604, Out: true}) // final notice for crash peer 8802
 	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
 		SelfID:     ownerID,
 		Prefixes:   []string{"."},
@@ -2168,6 +2171,155 @@ func TestPMPermitCP1ToCP4SafetyAndRecovery(t *testing.T) {
 	recRace, _, err = env.store.GetPMPeer(ctx, ownerID, peerRaceID, 4056)
 	if err != nil || recRace.Status != appstore.PMStatusPending || recRace.TelegramBlockStatus != appstore.TGBlockNotRequested {
 		t.Fatalf("final state after B completion = (%+v, %v), want (pending, not_requested)", recRace, err)
+	}
+}
+
+func TestPMPermitFinalBlockNoticeOrderFailureAndRetry(t *testing.T) {
+	ctx := context.Background()
+	env := setupAutomationTest(t)
+	const ownerID int64 = 100
+	const peerID int64 = 9901
+
+	if err := env.store.SetPMConfig(ctx, ownerID, true, 1, "wait", 1000); err != nil {
+		t.Fatalf("SetPMConfig: %v", err)
+	}
+
+	blocker := &fakePMBlocker{}
+	env.pmpermit.SetTelegramBlocker(blocker)
+	env.pmpermit.SetUserPeerResolver(func(_ context.Context, uid int64) (tg.InputPeerClass, error) {
+		return &tg.InputPeerUser{UserID: uid, AccessHash: 990101}, nil
+	})
+
+	mock := tgmock.NewRequire(t)
+	// 1st incoming PM -> warning 1.
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9701, Out: true})
+	// 2nd incoming PM -> threshold -> final notice fails -> contacts.block MUST NOT be called.
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenRPCErr(tgerr.New(500, "NOTICE_SEND_FAILED"))
+
+	handler, err := NewClassAHandler(ClassAOrchestratorConfig{
+		SelfID:     ownerID,
+		Prefixes:   []string{"."},
+		Registry:   env.reg,
+		API:        tg.NewClient(mock),
+		PMPermit:   env.pmpermit,
+		AFK:        env.afk,
+		Provenance: env.store,
+	})
+	if err != nil {
+		t.Fatalf("NewClassAHandler: %v", err)
+	}
+
+	peer := runtime.PeerKey{Kind: runtime.PeerUser, ID: peerID}
+	entities := runtime.EntityContext{
+		Users: []tg.UserClass{
+			&tg.User{ID: ownerID, AccessHash: 1},
+			&tg.User{ID: peerID, AccessHash: 990101},
+		},
+	}
+
+	for _, msgID := range []int{1, 2} {
+		if err := handler(ctx, runtime.WorkItem{
+			Class:    runtime.ClassA,
+			Peer:     peer,
+			Entities: entities,
+			Update: &tg.UpdateNewMessage{
+				Message: &tg.Message{ID: msgID, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+			},
+		}); err != nil {
+			t.Fatalf("incoming PM %d: %v", msgID, err)
+		}
+	}
+	if blocker.blockCalls != 0 {
+		t.Fatalf("expected 0 BlockUser calls when final notice fails, got %d", blocker.blockCalls)
+	}
+	rec, _, err := env.store.GetPMPeer(ctx, ownerID, peerID, 1001)
+	if err != nil || rec.Status != appstore.PMStatusBlocked || rec.BlockNoticeStatus != appstore.BlockNoticeFailed || rec.TelegramBlockStatus != appstore.TGBlockPending {
+		t.Fatalf("after notice failure = (%+v, %v), want (blocked, notice_failed, block_pending)", rec, err)
+	}
+
+	// .pmpermit retry recovers notice_failed -> sends notice -> notice_sent -> calls BlockUser -> telegram_blocked.
+	ownerPeer := runtime.PeerKey{Kind: runtime.PeerUser, ID: ownerID}
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9702, Out: true}) // final notice
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9703, Out: true}) // command reply
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 10, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit retry 9901"},
+		},
+	}); err != nil {
+		t.Fatalf(".pmpermit retry: %v", err)
+	}
+	if blocker.blockCalls != 1 {
+		t.Fatalf("expected 1 BlockUser call after notice retry, got %d", blocker.blockCalls)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1002)
+	if err != nil || rec.BlockNoticeStatus != appstore.BlockNoticeSent || rec.TelegramBlockStatus != appstore.TGBlockBlocked {
+		t.Fatalf("after retry = (%+v, %v), want (notice_sent, telegram_blocked)", rec, err)
+	}
+
+	// Retry when notice_sent + block_failed MUST NOT resend final notice, only calls BlockUser.
+	if err := env.store.SetPMTelegramBlockStatus(ctx, ownerID, peerID, appstore.TGBlockFailed, 1003, "rpc_error"); err != nil {
+		t.Fatalf("SetPMTelegramBlockStatus(block_failed): %v", err)
+	}
+	// Only 1 mock expectation (the command reply), proving final notice is NOT sent again.
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9704, Out: true})
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 11, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit retry 9901"},
+		},
+	}); err != nil {
+		t.Fatalf(".pmpermit retry (notice_sent + block_failed): %v", err)
+	}
+	if blocker.blockCalls != 2 {
+		t.Fatalf("expected 2 BlockUser calls total, got %d", blocker.blockCalls)
+	}
+
+	// Replay after crash when notice_sent + block_pending MUST NOT resend final notice, directly runs BlockUser.
+	if err := env.store.SetPMTelegramBlockStatus(ctx, ownerID, peerID, appstore.TGBlockPending, 1004, ""); err != nil {
+		t.Fatalf("SetPMTelegramBlockStatus(block_pending): %v", err)
+	}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     peer,
+		Entities: entities,
+		Update: &tg.UpdateNewMessage{
+			Message: &tg.Message{ID: 2, Out: false, PeerID: &tg.PeerUser{UserID: peerID}, FromID: &tg.PeerUser{UserID: peerID}, Message: "hi"},
+		},
+	}); err != nil {
+		t.Fatalf("replay (notice_sent + block_pending): %v", err)
+	}
+	if blocker.blockCalls != 3 {
+		t.Fatalf("expected 3 BlockUser calls after replay, got %d", blocker.blockCalls)
+	}
+
+	// ResetPMPeer resets block_notice_status to not_required.
+	if _, err := env.store.ResetPMPeer(ctx, ownerID, peerID, 1005, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("ResetPMPeer: %v", err)
+	}
+	rec, _, err = env.store.GetPMPeer(ctx, ownerID, peerID, 1006)
+	if err != nil || rec.Status != appstore.PMStatusPending || rec.BlockNoticeStatus != appstore.BlockNoticeNotRequired {
+		t.Fatalf("after ResetPMPeer = (%+v, %v), want (pending, not_required)", rec, err)
+	}
+
+	// Concurrent ClaimPMBlockNotice: only 1 caller wins.
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerID, 20, 1, 1010, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, peerID, 21, 1, 1011, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning 2: %v", err)
+	}
+	n1, err := env.store.ClaimPMBlockNotice(ctx, ownerID, peerID, 1012, "ntok-1")
+	if err != nil || !n1 {
+		t.Fatalf("first ClaimPMBlockNotice = (%v, %v), want (true, nil)", n1, err)
+	}
+	n2, err := env.store.ClaimPMBlockNotice(ctx, ownerID, peerID, 1013, "ntok-2")
+	if err != nil || n2 {
+		t.Fatalf("concurrent ClaimPMBlockNotice = (%v, %v), want (false, nil)", n2, err)
 	}
 }
 

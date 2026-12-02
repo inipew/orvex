@@ -54,6 +54,19 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 		prefixes = []string{"."}
 	}
 	botSent := newBotSentTracker(1024)
+	recordBotSent := func(peer runtime.PeerKey, msgID int) {
+		botSent.Record(peer, msgID)
+		if cfg.Provenance != nil {
+			writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := cfg.Provenance.RecordBotSentMessage(writeCtx, cfg.SelfID, int(peer.Kind), peer.ID, msgID, time.Now().Unix()); err != nil && cfg.Logger != nil {
+				cfg.Logger.Warn("failed to durably record bot-sent provenance", zap.Error(err))
+			}
+		}
+	}
+	if cfg.PMPermit != nil && cfg.API != nil {
+		cfg.PMPermit.SetNoticeAPI(cfg.API, recordBotSent)
+	}
 
 	return func(ctx context.Context, w runtime.WorkItem) error {
 		// Capture monotonic dispatch timestamp at the start of update processing.
@@ -97,16 +110,7 @@ func NewClassAHandler(cfg ClassAOrchestratorConfig) (func(context.Context, runti
 				IsOutgoing:   msg.Out,
 				RPCTimeout:   0,
 				TaskTracker:  cfg.TaskTracker,
-				OnSent: func(peer runtime.PeerKey, msgID int) {
-					botSent.Record(peer, msgID)
-					if cfg.Provenance != nil {
-						writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-						defer cancel()
-						if err := cfg.Provenance.RecordBotSentMessage(writeCtx, cfg.SelfID, int(peer.Kind), peer.ID, msgID, time.Now().Unix()); err != nil && cfg.Logger != nil {
-							cfg.Logger.Warn("failed to durably record bot-sent provenance", zap.Error(err))
-						}
-					}
-				},
+				OnSent:       recordBotSent,
 			})
 			if err != nil {
 				return nil, err

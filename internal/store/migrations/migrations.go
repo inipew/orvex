@@ -207,6 +207,13 @@ func Phase3() []sqlite.Migration {
 ALTER TABLE pmpermit_peers ADD COLUMN telegram_block_updated_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE pmpermit_peers ADD COLUMN telegram_block_error TEXT NOT NULL DEFAULT '';`,
 		},
+		sqlite.Migration{
+			Version: 12,
+			Name:    "add_pmpermit_block_notice_status",
+			SQL: `ALTER TABLE pmpermit_peers ADD COLUMN block_notice_status TEXT NOT NULL DEFAULT 'not_required' CHECK (block_notice_status IN ('not_required', 'notice_pending', 'notice_sent', 'notice_failed'));
+ALTER TABLE pmpermit_peers ADD COLUMN block_notice_updated_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pmpermit_peers ADD COLUMN block_notice_error TEXT NOT NULL DEFAULT '';`,
+		},
 	)
 	return migs
 }

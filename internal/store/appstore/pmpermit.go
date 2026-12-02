@@ -48,6 +48,17 @@ const (
 	TGUnblockFailed     TelegramBlockStatus = "unblock_failed"
 )
 
+// BlockNoticeStatus represents the final block notice delivery state,
+// tracked separately from local PMPeerStatus and TelegramBlockStatus.
+type BlockNoticeStatus string
+
+const (
+	BlockNoticeNotRequired BlockNoticeStatus = "not_required"
+	BlockNoticePending     BlockNoticeStatus = "notice_pending"
+	BlockNoticeSent        BlockNoticeStatus = "notice_sent"
+	BlockNoticeFailed      BlockNoticeStatus = "notice_failed"
+)
+
 var (
 	// ErrPMConfigInvalid is returned when PM Permit configuration violates bounds.
 	ErrPMConfigInvalid = errors.New("appstore: invalid pmpermit configuration")
@@ -84,6 +95,9 @@ type PMPeerState struct {
 	TelegramBlockStatus    TelegramBlockStatus
 	TelegramBlockUpdatedAt int64
 	TelegramBlockError     string
+	BlockNoticeStatus      BlockNoticeStatus
+	BlockNoticeUpdatedAt   int64
+	BlockNoticeError       string
 }
 
 func isValidPMStatus(st PMPeerStatus) bool {
@@ -210,15 +224,16 @@ func (s *SQLiteStore) GetPMPeer(ctx context.Context, ownerUserID, peerID, nowUni
 	}
 
 	var out PMPeerState
-	var statusStr, tgStatusStr string
+	var statusStr, tgStatusStr, noticeStatusStr string
 	var lastWarnSentInt int
 	err := s.pools.Reader.QueryRowContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error, block_notice_status, block_notice_updated_at, block_notice_error
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND peer_id = ?`,
 		ownerUserID, peerID,
-	).Scan(&out.OwnerUserID, &out.PeerID, &statusStr, &out.WarnCount, &out.LastWarnAt, &out.LastWarnMsgID, &lastWarnSentInt, &out.ExpiresAt, &out.UpdatedAt, &tgStatusStr, &out.TelegramBlockUpdatedAt, &out.TelegramBlockError)
+	).Scan(&out.OwnerUserID, &out.PeerID, &statusStr, &out.WarnCount, &out.LastWarnAt, &out.LastWarnMsgID, &lastWarnSentInt, &out.ExpiresAt, &out.UpdatedAt, &tgStatusStr, &out.TelegramBlockUpdatedAt, &out.TelegramBlockError, &noticeStatusStr, &out.BlockNoticeUpdatedAt, &out.BlockNoticeError)
 	out.TelegramBlockStatus = TelegramBlockStatus(tgStatusStr)
+	out.BlockNoticeStatus = BlockNoticeStatus(noticeStatusStr)
 	out.LastWarnSent = lastWarnSentInt == 1
 	if errors.Is(err, sql.ErrNoRows) {
 		return PMPeerState{}, false, nil
@@ -393,15 +408,16 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 	var cur PMPeerState
 	var statusStr string
 	var lastWarnSentInt int
-	var tgStatusStr string
+	var tgStatusStr, noticeStatusStr string
 	exists := true
 	err = tx.QueryRowContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error, block_notice_status, block_notice_updated_at, block_notice_error
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND peer_id = ?`,
 		ownerUserID, peerID,
-	).Scan(&cur.OwnerUserID, &cur.PeerID, &statusStr, &cur.WarnCount, &cur.LastWarnAt, &cur.LastWarnMsgID, &lastWarnSentInt, &cur.ExpiresAt, &cur.UpdatedAt, &tgStatusStr, &cur.TelegramBlockUpdatedAt, &cur.TelegramBlockError)
+	).Scan(&cur.OwnerUserID, &cur.PeerID, &statusStr, &cur.WarnCount, &cur.LastWarnAt, &cur.LastWarnMsgID, &lastWarnSentInt, &cur.ExpiresAt, &cur.UpdatedAt, &tgStatusStr, &cur.TelegramBlockUpdatedAt, &cur.TelegramBlockError, &noticeStatusStr, &cur.BlockNoticeUpdatedAt, &cur.BlockNoticeError)
 	cur.TelegramBlockStatus = TelegramBlockStatus(tgStatusStr)
+	cur.BlockNoticeStatus = BlockNoticeStatus(noticeStatusStr)
 	cur.LastWarnSent = lastWarnSentInt == 1
 	if errors.Is(err, sql.ErrNoRows) {
 		exists = false
@@ -453,14 +469,18 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 
 	tgStatus := TGBlockNotRequested
 	tgUpdatedAt := int64(0)
+	noticeStatus := BlockNoticeNotRequired
+	noticeUpdatedAt := int64(0)
 	if nextStatus == PMStatusBlocked {
 		tgStatus = TGBlockPending
 		tgUpdatedAt = nowUnix
+		noticeStatus = BlockNoticePending
+		noticeUpdatedAt = nowUnix
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error)
-		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '')
+		`INSERT INTO pmpermit_peers (owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error, block_notice_status, block_notice_updated_at, block_notice_error)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', ?, ?, '')
 		 ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
 			status                    = excluded.status,
 			warn_count                = excluded.warn_count,
@@ -471,8 +491,11 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 			updated_at                = excluded.updated_at,
 			telegram_block_status     = excluded.telegram_block_status,
 			telegram_block_updated_at = excluded.telegram_block_updated_at,
-			telegram_block_error      = ''`,
-		ownerUserID, peerID, string(nextStatus), nextWarns, nowUnix, msgID, nextExpires, nowUnix, string(tgStatus), tgUpdatedAt,
+			telegram_block_error      = '',
+			block_notice_status       = excluded.block_notice_status,
+			block_notice_updated_at   = excluded.block_notice_updated_at,
+			block_notice_error        = ''`,
+		ownerUserID, peerID, string(nextStatus), nextWarns, nowUnix, msgID, nextExpires, nowUnix, string(tgStatus), tgUpdatedAt, string(noticeStatus), noticeUpdatedAt,
 	); err != nil {
 		return PMPeerState{}, false, fmt.Errorf("appstore: upsert pmpermit warn: %w", err)
 	}
@@ -492,6 +515,8 @@ func (s *SQLiteStore) RecordPMWarning(ctx context.Context, ownerUserID, peerID i
 		UpdatedAt:              nowUnix,
 		TelegramBlockStatus:    tgStatus,
 		TelegramBlockUpdatedAt: tgUpdatedAt,
+		BlockNoticeStatus:      noticeStatus,
+		BlockNoticeUpdatedAt:   noticeUpdatedAt,
 	}, false, nil
 }
 
@@ -571,9 +596,10 @@ func (s *SQLiteStore) ResetPMPeer(ctx context.Context, ownerUserID, peerID, nowU
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE pmpermit_peers
-		 SET status = ?, warn_count = 0, last_warn_at = 0, last_warn_msg_id = 0, last_warn_sent = 0, expires_at = ?, updated_at = ?
+		 SET status = ?, warn_count = 0, last_warn_at = 0, last_warn_msg_id = 0, last_warn_sent = 0, expires_at = ?, updated_at = ?,
+		     block_notice_status = ?, block_notice_updated_at = 0, block_notice_error = ''
 		 WHERE owner_user_id = ? AND peer_id = ?`,
-		string(PMStatusPending), expiresAt, nowUnix, ownerUserID, peerID,
+		string(PMStatusPending), expiresAt, nowUnix, string(BlockNoticeNotRequired), ownerUserID, peerID,
 	); err != nil {
 		return false, fmt.Errorf("appstore: update reset pmpermit peer: %w", err)
 	}
@@ -601,7 +627,7 @@ func (s *SQLiteStore) ListPMPeers(ctx context.Context, ownerUserID, nowUnix int6
 	}
 
 	rows, err := s.pools.Reader.QueryContext(ctx,
-		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error
+		`SELECT owner_user_id, peer_id, status, warn_count, last_warn_at, last_warn_msg_id, last_warn_sent, expires_at, updated_at, telegram_block_status, telegram_block_updated_at, telegram_block_error, block_notice_status, block_notice_updated_at, block_notice_error
 		 FROM pmpermit_peers
 		 WHERE owner_user_id = ? AND (status = ? OR (expires_at > 0 AND expires_at > ?))
 		 ORDER BY updated_at DESC, peer_id ASC
@@ -616,17 +642,19 @@ func (s *SQLiteStore) ListPMPeers(ctx context.Context, ownerUserID, nowUnix int6
 	var out []PMPeerState
 	for rows.Next() {
 		var item PMPeerState
-		var statusStr, tgStatusStr string
+		var statusStr, tgStatusStr, noticeStatusStr string
 		var lastWarnSentInt int
 		if err := rows.Scan(
 			&item.OwnerUserID, &item.PeerID, &statusStr, &item.WarnCount,
 			&item.LastWarnAt, &item.LastWarnMsgID, &lastWarnSentInt, &item.ExpiresAt, &item.UpdatedAt,
 			&tgStatusStr, &item.TelegramBlockUpdatedAt, &item.TelegramBlockError,
+			&noticeStatusStr, &item.BlockNoticeUpdatedAt, &item.BlockNoticeError,
 		); err != nil {
 			return nil, false, fmt.Errorf("appstore: scan pmpermit peer: %w", err)
 		}
 		item.Status = PMPeerStatus(statusStr)
 		item.TelegramBlockStatus = TelegramBlockStatus(tgStatusStr)
+		item.BlockNoticeStatus = BlockNoticeStatus(noticeStatusStr)
 		item.LastWarnSent = lastWarnSentInt == 1
 		if !isValidPMRecord(item.Status, item.WarnCount, item.ExpiresAt) {
 			return nil, false, ErrPMCorruptRecord
@@ -822,10 +850,12 @@ func (s *SQLiteStore) CompletePMUnblock(ctx context.Context, ownerUserID, peerID
 		`UPDATE pmpermit_peers
 		 SET status = ?, warn_count = 0, last_warn_at = 0, last_warn_msg_id = 0, last_warn_sent = 0,
 		     expires_at = ?, updated_at = ?,
-		     telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = ''
+		     telegram_block_status = ?, telegram_block_updated_at = ?, telegram_block_error = '',
+		     block_notice_status = ?, block_notice_updated_at = ?, block_notice_error = ''
 		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND telegram_block_status = ? AND telegram_block_error = ?`,
 		string(PMStatusPending), nextExpires, nowUnix,
 		string(TGBlockNotRequested), nowUnix,
+		string(BlockNoticeNotRequired), nowUnix,
 		ownerUserID, peerID, string(PMStatusBlocked), string(TGUnblockPending), inflightMarker,
 	)
 	if err != nil {
@@ -890,6 +920,62 @@ func (s *SQLiteStore) FinishPMTelegramBlock(ctx context.Context, ownerUserID, pe
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("appstore: finish pmpermit telegram block rows: %w", err)
+	}
+	return n > 0, nil
+}
+
+// ClaimPMBlockNotice atomically claims the right to send the final block notice
+// for a locally blocked peer. Only one caller wins the claim token at a time.
+func (s *SQLiteStore) ClaimPMBlockNotice(ctx context.Context, ownerUserID, peerID, nowUnix int64, claimToken string) (bool, error) {
+	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
+		return false, fmt.Errorf("%w: invalid notice claim parameters", ErrPMConfigInvalid)
+	}
+	const noticeStaleSeconds = 30
+	staleCutoff := nowUnix - noticeStaleSeconds
+	inflightMarker := "inflight:" + claimToken
+	res, err := s.pools.Writer.ExecContext(ctx,
+		`UPDATE pmpermit_peers
+		 SET block_notice_status = ?, block_notice_updated_at = ?, block_notice_error = ?
+		 WHERE owner_user_id = ? AND peer_id = ? AND status = ?
+		   AND (
+			block_notice_status = ?
+			OR (block_notice_status = ? AND (block_notice_error = '' OR block_notice_error NOT LIKE 'inflight:%' OR block_notice_updated_at <= ?))
+		   )`,
+		string(BlockNoticePending), nowUnix, inflightMarker,
+		ownerUserID, peerID, string(PMStatusBlocked),
+		string(BlockNoticeFailed),
+		string(BlockNoticePending), staleCutoff,
+	)
+	if err != nil {
+		return false, fmt.Errorf("appstore: claim pmpermit block notice: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("appstore: claim pmpermit block notice rows: %w", err)
+	}
+	return n > 0, nil
+}
+
+// FinishPMBlockNotice conditionally updates block_notice_status only if the
+// caller's inflight claim token still owns the pending notice operation.
+func (s *SQLiteStore) FinishPMBlockNotice(ctx context.Context, ownerUserID, peerID int64, claimToken string, nextStatus BlockNoticeStatus, updatedAt int64, safeErr string) (bool, error) {
+	if ownerUserID <= 0 || peerID == 0 || claimToken == "" {
+		return false, fmt.Errorf("%w: invalid finish notice parameters", ErrPMConfigInvalid)
+	}
+	inflightMarker := "inflight:" + claimToken
+	res, err := s.pools.Writer.ExecContext(ctx,
+		`UPDATE pmpermit_peers
+		 SET block_notice_status = ?, block_notice_updated_at = ?, block_notice_error = ?
+		 WHERE owner_user_id = ? AND peer_id = ? AND status = ? AND block_notice_status = ? AND block_notice_error = ?`,
+		string(nextStatus), updatedAt, safeErr,
+		ownerUserID, peerID, string(PMStatusBlocked), string(BlockNoticePending), inflightMarker,
+	)
+	if err != nil {
+		return false, fmt.Errorf("appstore: finish pmpermit block notice: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("appstore: finish pmpermit block notice rows: %w", err)
 	}
 	return n > 0, nil
 }
