@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -2395,6 +2396,7 @@ func TestPMPermitLifecycleSafetyValidationAndUX(t *testing.T) {
 type deadlineCheckingBlocker struct {
 	blockHasDeadline   bool
 	unblockHasDeadline bool
+	unblockCalls       int
 	unblockErr         error
 }
 
@@ -2405,6 +2407,7 @@ func (d *deadlineCheckingBlocker) BlockUser(ctx context.Context, _ tg.InputPeerC
 
 func (d *deadlineCheckingBlocker) UnblockUser(ctx context.Context, _ tg.InputPeerClass) error {
 	_, d.unblockHasDeadline = ctx.Deadline()
+	d.unblockCalls++
 	return d.unblockErr
 }
 
@@ -2572,7 +2575,12 @@ func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
 	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, staleBlockPeerID, 6010, "b-stale"); err != nil || !claimed {
 		t.Fatalf("ClaimPMTelegramBlock = (%v, %v)", claimed, err)
 	}
-	// Reset after 30s stale lease succeeds -> status=pending, tg=block_pending.
+	// AT-25: an active block_pending claim must not be superseded by unblock.
+	if _, err := env.store.BeginPMUnblock(ctx, ownerID, staleBlockPeerID, 6011, "u-too-early"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("BeginPMUnblock(active block_pending) = %v, want sql.ErrNoRows", err)
+	}
+	// Reset after the 30s lease is stale. The prior RPC outcome is uncertain;
+	// the explicit unblock below is a compensating reconciliation request.
 	if okReset, err := env.store.ResetPMPeer(ctx, ownerID, staleBlockPeerID, 6045, appstore.DefaultPMPeerTTL); err != nil || !okReset {
 		t.Fatalf("ResetPMPeer(stale block_pending) = (%v, %v), want (true, nil)", okReset, err)
 	}
@@ -2586,6 +2594,52 @@ func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
 	}
 	if completed, err := env.store.CompletePMUnblock(ctx, ownerID, staleBlockPeerID, "u-after-reset", 6048); err != nil || !completed {
 		t.Fatalf("CompletePMUnblock = (%v, %v), want (true, nil)", completed, err)
+	}
+
+	// AT-27/AT-28: stale block_pending can be explicitly reconciled without a
+	// preceding reset, and its late completion is fenced by the new unblock token.
+	const staleNoResetPeerID int64 = 9965
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 40, 1, 6100, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleNoReset 1: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 41, 1, 6101, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleNoReset 2: %v", err)
+	}
+	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, staleNoResetPeerID, 6110, "b-stale-no-reset"); err != nil || !claimed {
+		t.Fatalf("ClaimPMTelegramBlock(staleNoReset) = (%v, %v)", claimed, err)
+	}
+	if _, err := env.store.BeginPMUnblock(ctx, ownerID, staleNoResetPeerID, 6141, "u-stale-no-reset"); err != nil {
+		t.Fatalf("BeginPMUnblock(stale without reset): %v", err)
+	}
+	if staleDone, err := env.store.FinishPMTelegramBlock(ctx, ownerID, staleNoResetPeerID, "b-stale-no-reset", appstore.TGBlockBlocked, 6142, ""); err != nil || staleDone {
+		t.Fatalf("late FinishPMTelegramBlock = (%v, %v), want (false, nil)", staleDone, err)
+	}
+	// AT-29: exercise the external compensation path. The old contacts.block
+	// outcome is unknowable after lease expiry, so explicit unblock must issue a
+	// fresh contacts.unblock rather than assuming the stale request never landed.
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 42, 1, 6200, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleNoReset 3: %v", err)
+	}
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 43, 1, 6201, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning staleNoReset 4: %v", err)
+	}
+	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, staleNoResetPeerID, 6210, "b-ambiguous"); err != nil || !claimed {
+		t.Fatalf("ClaimPMTelegramBlock(ambiguous) = (%v, %v)", claimed, err)
+	}
+	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9820, Out: true})
+	blocker.unblockErr = nil
+	beforeUnblockCalls := blocker.unblockCalls
+	staleEntities := runtime.EntityContext{Users: []tg.UserClass{&tg.User{ID: ownerID, AccessHash: 1}, &tg.User{ID: staleNoResetPeerID, AccessHash: 996201}}}
+	if err := handler(ctx, runtime.WorkItem{
+		Class:    runtime.ClassA,
+		Peer:     ownerPeer,
+		Entities: staleEntities,
+		Update:   &tg.UpdateNewMessage{Message: &tg.Message{ID: 12, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 9965"}},
+	}); err != nil {
+		t.Fatalf("AT-29 unblock ambiguous stale block: %v", err)
+	}
+	if blocker.unblockCalls != beforeUnblockCalls+1 {
+		t.Fatalf("AT-29 UnblockUser calls = %d, want %d", blocker.unblockCalls, beforeUnblockCalls+1)
 	}
 }
 
