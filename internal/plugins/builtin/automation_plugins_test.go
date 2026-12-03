@@ -2617,24 +2617,25 @@ func TestPMPermitFNC5ToFNC9Acceptance(t *testing.T) {
 	// AT-29: exercise the external compensation path. The old contacts.block
 	// outcome is unknowable after lease expiry, so explicit unblock must issue a
 	// fresh contacts.unblock rather than assuming the stale request never landed.
-	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 42, 1, 6200, appstore.DefaultPMPeerTTL); err != nil {
-		t.Fatalf("RecordPMWarning staleNoReset 3: %v", err)
+	const ambiguousPeerID int64 = 9966
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, ambiguousPeerID, 42, 1, 6200, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning ambiguous 1: %v", err)
 	}
-	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, staleNoResetPeerID, 43, 1, 6201, appstore.DefaultPMPeerTTL); err != nil {
-		t.Fatalf("RecordPMWarning staleNoReset 4: %v", err)
+	if _, _, err := env.store.RecordPMWarning(ctx, ownerID, ambiguousPeerID, 43, 1, 6201, appstore.DefaultPMPeerTTL); err != nil {
+		t.Fatalf("RecordPMWarning ambiguous 2: %v", err)
 	}
-	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, staleNoResetPeerID, 6210, "b-ambiguous"); err != nil || !claimed {
+	if claimed, err := env.store.ClaimPMTelegramBlock(ctx, ownerID, ambiguousPeerID, 6210, "b-ambiguous"); err != nil || !claimed {
 		t.Fatalf("ClaimPMTelegramBlock(ambiguous) = (%v, %v)", claimed, err)
 	}
 	mock.ExpectFunc(func(bin.Encoder) {}).ThenResult(&tg.UpdateShortSentMessage{ID: 9820, Out: true})
 	blocker.unblockErr = nil
 	beforeUnblockCalls := blocker.unblockCalls
-	staleEntities := runtime.EntityContext{Users: []tg.UserClass{&tg.User{ID: ownerID, AccessHash: 1}, &tg.User{ID: staleNoResetPeerID, AccessHash: 996201}}}
+	staleEntities := runtime.EntityContext{Users: []tg.UserClass{&tg.User{ID: ownerID, AccessHash: 1}, &tg.User{ID: ambiguousPeerID, AccessHash: 996601}}}
 	if err := handler(ctx, runtime.WorkItem{
 		Class:    runtime.ClassA,
 		Peer:     ownerPeer,
 		Entities: staleEntities,
-		Update:   &tg.UpdateNewMessage{Message: &tg.Message{ID: 12, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 9965"}},
+		Update:   &tg.UpdateNewMessage{Message: &tg.Message{ID: 12, Out: true, PeerID: &tg.PeerUser{UserID: ownerID}, FromID: &tg.PeerUser{UserID: ownerID}, Message: ".pmpermit unblock 9966"}},
 	}); err != nil {
 		t.Fatalf("AT-29 unblock ambiguous stale block: %v", err)
 	}
